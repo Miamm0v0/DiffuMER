@@ -49,9 +49,10 @@ def masked_diffusion_loss(
     """Compute the LLaDA-style masked-token diffusion objective.
 
     Cross entropy is evaluated strictly at positions selected by
-    ``corruption_mask``.  Each selected token is importance weighted by
-    ``1 / p_mask`` and normalized by the number of supervised tokens in its
-    sample, matching LLaDA's continuous-time masked diffusion objective.
+    ``corruption_mask``. Each selected token is weighted by ``1 / p_mask``
+    for its corruption strategy and normalized by the number of supervised
+    tokens in its sample. For random token masking this uses LLaDA's
+    continuous-time schedule.
 
     The importance weight is kept token-shaped internally so block-wise loss
     factors can be multiplied into it later without changing the reduction.
@@ -126,7 +127,7 @@ def verifier_loss(
     targets: Mapping[str, torch.Tensor | None],
     valid_masks: Mapping[str, torch.Tensor | None],
 ) -> dict[str, torch.Tensor]:
-    """Return quality, grounding, adequacy, and relation losses independently.
+    """Return the five verifier task losses independently.
 
     Predictions come from semantic verifier heads, not the language-model
     vocabulary logits. Quality uses raw binary logits shaped like its targets
@@ -137,6 +138,7 @@ def verifier_loss(
         grounding: 0 supported, 1 contradicted, 2 undetermined
         adequacy: 0 adequate, 1 inadequate, 2 undetermined
         relation: 0 compatible, 1 conflicting, 2 undetermined
+        discrepancy: 0 aligned, 1 discrepant, 2 undetermined
 
     Each annotated task requires its own valid mask with the target shape.
     Quality masks must exclude MASK, fixed boundary tokens, and post-EOS/PAD
@@ -160,7 +162,13 @@ def verifier_loss(
         raise TypeError("Verifier predictions must be floating-point logits.")
 
     losses: dict[str, torch.Tensor] = {}
-    for name in ("quality", "grounding", "adequacy", "relation"):
+    for name in (
+        "quality",
+        "grounding",
+        "adequacy",
+        "relation",
+        "discrepancy",
+    ):
         prediction = predictions.get(name)
         if prediction is not None and (
             not isinstance(prediction, torch.Tensor)

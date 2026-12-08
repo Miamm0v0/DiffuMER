@@ -2,8 +2,9 @@
 
 from __future__ import annotations
 
+import re
 from dataclasses import dataclass
-from typing import Any, Mapping, Sequence
+from typing import Any, Literal, Mapping, Sequence
 
 import torch
 
@@ -175,6 +176,37 @@ class VisibleSpan:
     token_indices: list[int]
     token_ids: list[int]
     text: str
+
+
+@dataclass(frozen=True, slots=True)
+class VerificationUnit:
+    """A revision target using zero-based, canvas-local token positions."""
+
+    batch_index: int
+    block_name: str
+    token_indices: tuple[int, ...]
+    scope: Literal["span", "block"]
+    assessable: bool
+
+
+@dataclass(frozen=True, slots=True)
+class VerificationUnitBatch:
+    """Verification units and their ``[unit, canvas_position]`` pool mask."""
+
+    units: tuple[VerificationUnit, ...]
+    token_mask: torch.Tensor
+
+    def to(self, device: torch.device | str) -> "VerificationUnitBatch":
+        return VerificationUnitBatch(
+            units=self.units,
+            token_mask=self.token_mask.to(device),
+        )
+
+
+_SEMANTIC_UNIT_END = re.compile(
+    r"[.!?;\u3002\uFF01\uFF1F\uFF1B]"
+    r"[\"'\u201D\u2019\uFF09)\]]*\s*$"
+)
 
 
 def _token_id(tokenizer: Any, token: str) -> int:
@@ -438,6 +470,181 @@ class CanvasBuilder:
                         )
                     )
         return spans
+
+    def _split_semantic_units(
+        self,
+        span: VisibleSpan,
+    ) -> list[tuple[tuple[int, ...], bool]]:
+        """Split one visible run at strong sentence/clause punctuation."""
+        units: list[tuple[tuple[int, ...], bool]] = []
+        current_indices: list[int] = []
+        current_token_ids: list[int] = []
+        for token_index, token_id in zip(span.token_indices, span.token_ids):
+            current_indices.append(token_index)
+            current_token_ids.append(token_id)
+            text = self.tokenizer.decode(
+                current_token_ids,
+                skip_special_tokens=True,
+            ).strip()
+            if text and _SEMANTIC_UNIT_END.search(text):
+                units.append((tuple(current_indices), True))
+                current_indices = []
+                current_token_ids = []
+
+        if current_indices:
+            text = self.tokenizer.decode(
+                current_token_ids,
+                skip_special_tokens=True,
+            ).strip()
+            if text:
+                units.append((tuple(current_indices), False))
+        return units
+
+    def verification_unit_mask(
+        self,
+        units: Sequence[VerificationUnit],
+        *,
+        device: torch.device | str | None = None,
+    ) -> torch.Tensor:
+        """Build a canvas-local token mask suitable for verifier pooling."""
+        mask = torch.zeros(
+            (len(units), self.layout.sequence_length),
+            dtype=torch.bool,
+            device=device,
+        )
+        for unit_index, unit in enumerate(units):
+            if any(
+                index < 0 or index >= self.layout.sequence_length
+                for index in unit.token_indices
+            ):
+                raise ValueError(
+                    f"Verification unit {unit_index} has an out-of-range "
+                    "canvas token index."
+                )
+            if unit.token_indices:
+                mask[unit_index, list(unit.token_indices)] = True
+        return mask
+
+    def build_verification_units(
+        self,
+        token_ids: torch.Tensor | CanvasBatch,
+    ) -> VerificationUnitBatch:
+        """Create conservative span/block targets for semantic verification.
+
+        Evidence and reasoning spans are split at strong punctuation. A local
+        unit is assessable only when its left context is known and it ends at
+        punctuation or at a completed block. Thus a visible run separated by
+        MASK is not automatically considered semantically complete.
+
+        Reasoning additionally receives a whole-block unit so non-localizable
+        inadequacy can revise the complete explanation. Emotion is represented
+        only by one whole-block unit. MASK, fixed boundaries, EOS, and PAD tails
+        are excluded from every unit mask.
+        """
+        if isinstance(token_ids, CanvasBatch):
+            token_ids = token_ids.input_ids
+        if token_ids.ndim == 1:
+            token_ids = token_ids.unsqueeze(0)
+        if token_ids.ndim != 2 or token_ids.shape[1] != self.layout.sequence_length:
+            raise ValueError(
+                "token_ids must have shape [batch, canvas_length], got "
+                f"{tuple(token_ids.shape)}."
+            )
+
+        output_device = token_ids.device
+        rows = token_ids.detach().cpu().tolist()
+        spans_by_block: dict[tuple[int, str], list[VisibleSpan]] = {}
+        for span in self.extract_visible_spans(token_ids):
+            spans_by_block.setdefault(
+                (span.batch_index, span.block_name), []
+            ).append(span)
+
+        terminal_ids = {self.token_ids.eos, self.token_ids.pad}
+        units: list[VerificationUnit] = []
+        for batch_index, row in enumerate(rows):
+            for block_name in TARGET_BLOCKS:
+                block_slice = self.layout.block_slices[block_name]
+                visible_indices: list[int] = []
+                contains_mask = False
+                reached_terminal = False
+                for token_index in range(block_slice.start, block_slice.stop):
+                    token_id = row[token_index]
+                    if token_id in terminal_ids:
+                        reached_terminal = True
+                        break
+                    if token_id == self.token_ids.mask:
+                        contains_mask = True
+                        continue
+                    visible_indices.append(token_index)
+
+                block_complete = (
+                    bool(visible_indices)
+                    and not contains_mask
+                    and (
+                        reached_terminal
+                        or visible_indices[-1] == block_slice.stop - 1
+                    )
+                )
+
+                if block_name == "emotion":
+                    if visible_indices:
+                        units.append(
+                            VerificationUnit(
+                                batch_index=batch_index,
+                                block_name=block_name,
+                                token_indices=tuple(visible_indices),
+                                scope="block",
+                                assessable=block_complete,
+                            )
+                        )
+                    continue
+
+                for span in spans_by_block.get((batch_index, block_name), []):
+                    known_left_context = span.token_indices[0] == block_slice.start
+                    semantic_units = self._split_semantic_units(span)
+                    for part_index, (indices, punctuation_closed) in enumerate(
+                        semantic_units
+                    ):
+                        is_last_part = part_index == len(semantic_units) - 1
+                        assessable = known_left_context and (
+                            punctuation_closed
+                            or (
+                                block_complete
+                                and is_last_part
+                                and indices[-1] == visible_indices[-1]
+                            )
+                        )
+                        units.append(
+                            VerificationUnit(
+                                batch_index=batch_index,
+                                block_name=block_name,
+                                token_indices=indices,
+                                scope="span",
+                                assessable=assessable,
+                            )
+                        )
+                        if punctuation_closed:
+                            known_left_context = True
+
+                if block_name == "reasoning" and visible_indices:
+                    units.append(
+                        VerificationUnit(
+                            batch_index=batch_index,
+                            block_name=block_name,
+                            token_indices=tuple(visible_indices),
+                            scope="block",
+                            assessable=block_complete,
+                        )
+                    )
+
+        unit_tuple = tuple(units)
+        return VerificationUnitBatch(
+            units=unit_tuple,
+            token_mask=self.verification_unit_mask(
+                unit_tuple,
+                device=output_device,
+            ),
+        )
 
     def decode_blocks(self, token_ids: torch.Tensor) -> list[dict[str, str]]:
         """Decode canvases, stopping each block at EOS, PAD, or remaining MASK."""

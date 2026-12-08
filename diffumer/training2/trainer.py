@@ -1,4 +1,4 @@
-"""DiffuMER training with reconstructible checkpoints and verifier objectives."""
+"""DiffuMER training with diffusion, draft verification, and draft repair."""
 
 from __future__ import annotations
 
@@ -24,6 +24,7 @@ from diffumer.model.canvas import (
     CanvasConfig,
     DIFFUMER_SPECIAL_TOKENS,
     MASK_TOKEN,
+    VerificationUnitBatch,
 )
 from diffumer.model.diffumer_model import DiffuMERModel
 
@@ -35,6 +36,13 @@ SchedulerType = Literal["linear", "cosine", "constant"]
 Precision = Literal["fp32", "fp16", "bf16"]
 LossFunction = Callable[..., torch.Tensor]
 VerifierLossFunction = Callable[..., dict[str, torch.Tensor]]
+VERIFIER_TASKS = (
+    "quality",
+    "grounding",
+    "adequacy",
+    "relation",
+    "discrepancy",
+)
 
 
 @dataclass(slots=True)
@@ -59,11 +67,14 @@ class TrainerConfig:
     lambda_grounding: float = 0.0
     lambda_adequacy: float = 0.0
     lambda_relation: float = 0.0
+    lambda_discrepancy: float = 0.0
     log_every_steps: int = 10
     save_every_steps: int | None = 500
     save_at_end: bool = True
     save_trainable_only: bool = True
     seed: int = 42
+    lambda_diffusion: float = 1.0
+    lambda_repair: float = 0.0
 
     def __post_init__(self) -> None:
         if self.epochs <= 0:
@@ -91,11 +102,21 @@ class TrainerConfig:
         weights = (
             self.lambda_quality, self.lambda_grounding,
             self.lambda_adequacy, self.lambda_relation,
+            self.lambda_discrepancy,
         )
         if any(not math.isfinite(weight) or weight < 0 for weight in weights):
             raise ValueError("Verifier loss weights must be finite and non-negative.")
         if self.train_mode == "verifier" and not any(weights):
             raise ValueError("verifier mode requires at least one positive loss weight.")
+        generator_weights = (self.lambda_diffusion, self.lambda_repair)
+        if any(not math.isfinite(weight) or weight < 0 for weight in generator_weights):
+            raise ValueError("Diffusion and repair loss weights must be finite and non-negative.")
+        if not any(generator_weights) and not any(weights):
+            raise ValueError("Training requires at least one positive loss weight.")
+        if self.lambda_repair > 0 and self.train_mode == "verifier":
+            raise ValueError("Repair loss requires trainable generator parameters.")
+        if self.lambda_repair > 0 and any(weights) and self.train_mode == "audio_adapter":
+            raise ValueError("Joint verifier and repair training requires full or freeze_llada mode.")
         if self.scheduler not in {"linear", "cosine", "constant"}:
             raise ValueError(f"Unsupported scheduler: {self.scheduler}")
         if self.precision not in {"fp32", "fp16", "bf16"}:
@@ -153,6 +174,22 @@ def _audio_adapter_config(model: DiffuMERModel) -> dict[str, Any]:
     }
 
 
+def _verifier_training_status(
+    verifier_metadata: Mapping[str, Any],
+) -> dict[str, bool]:
+    status = verifier_metadata.get("training_status")
+    if isinstance(status, Mapping):
+        return {
+            name: bool(status.get(name, False))
+            for name in VERIFIER_TASKS
+        }
+    legacy_trained = bool(verifier_metadata.get("is_trained", False))
+    return {
+        name: legacy_trained and name != "discrepancy"
+        for name in VERIFIER_TASKS
+    }
+
+
 class DiffuMERTrainer:
     """Connect a DataLoader/collator, DiffuMERModel, loss, and optimizer loop."""
 
@@ -180,12 +217,41 @@ class DiffuMERTrainer:
             model_config or getattr(model, "model_construction_config", {})
         )
         self.verifier_config = _plain_config(verifier_config)
-        self.verifier_is_trained = bool(getattr(model, "verifier_is_trained", False))
+        legacy_verifier_trained = bool(
+            getattr(model, "verifier_is_trained", False)
+        )
+        saved_training_status = getattr(
+            model,
+            "verifier_training_status",
+            None,
+        )
+        if isinstance(saved_training_status, Mapping):
+            self.verifier_training_status = {
+                name: bool(saved_training_status.get(name, False))
+                for name in VERIFIER_TASKS
+            }
+        else:
+            # Older checkpoints only recorded one verifier-wide flag. Treat a
+            # true legacy flag as evidence that every old output was trained;
+            # discrepancy did not exist in those checkpoints and stays false.
+            self.verifier_training_status = {
+                name: legacy_verifier_trained and name != "discrepancy"
+                for name in VERIFIER_TASKS
+            }
+        self.verifier_is_trained = (
+            legacy_verifier_trained
+            or any(self.verifier_training_status.values())
+        )
+        self.model.verifier_training_status = dict(
+            self.verifier_training_status
+        )
+        self.model.verifier_is_trained = self.verifier_is_trained
         self.verifier_loss_weights = {
             "quality": self.config.lambda_quality,
             "grounding": self.config.lambda_grounding,
             "adequacy": self.config.lambda_adequacy,
             "relation": self.config.lambda_relation,
+            "discrepancy": self.config.lambda_discrepancy,
         }
         self.verifier_loss_fn = verifier_loss_fn
         if any(self.verifier_loss_weights.values()):
@@ -204,6 +270,9 @@ class DiffuMERTrainer:
         self._loss_component_totals: dict[str, float] = {}
         self._loss_component_batches = 0
         self._batch_has_verifier_supervision = False
+        self._batch_verifier_supervision = {
+            name: False for name in VERIFIER_TASKS
+        }
         seed_everything(self.config.seed)
 
         if len(train_dataloader) == 0:
@@ -317,22 +386,43 @@ class DiffuMERTrainer:
             dtype=dtype,
         )
 
-    def _forward_loss(self, batch: dict[str, Any]) -> torch.Tensor:
-        """Return a scalar; verifier annotations are loss inputs, never AVT inputs.
-
-        verifier_loss_fn follows verifier_loss(predictions, targets, valid_masks)
-        and returns quality/grounding/adequacy/relation scalar losses. Annotations
-        use independent verification_targets and verification_supervision_mask
-        mappings. Missing annotations must not be synthesized from gold text.
-        """
-        corruption_mask = batch.get("corruption_mask")
-        mask_probabilities = batch.get("mask_probabilities")
-        if corruption_mask is None or mask_probabilities is None:
+    @staticmethod
+    def _validate_verification_units(
+        provided: VerificationUnitBatch,
+        scored: VerificationUnitBatch | None,
+    ) -> None:
+        """Reject labels whose unit order differs from the scored draft."""
+        if not isinstance(provided, VerificationUnitBatch):
+            raise TypeError(
+                "verification_units must be a VerificationUnitBatch produced "
+                "from verification_canvas."
+            )
+        if not isinstance(scored, VerificationUnitBatch):
+            raise RuntimeError("verify_canvas did not return verification units.")
+        if provided.units != scored.units:
             raise ValueError(
-                "Training batches must contain corruption_mask and "
-                "mask_probabilities. Use DiffuMERDataCollator(mode='train')."
+                "verification_units do not match the units scored from "
+                "verification_canvas; semantic targets would be misaligned."
+            )
+        provided_mask = provided.token_mask.detach().to(
+            device="cpu",
+            dtype=torch.bool,
+        )
+        scored_mask = scored.token_mask.detach().to(
+            device="cpu",
+            dtype=torch.bool,
+        )
+        if (
+            provided_mask.shape != scored_mask.shape
+            or not torch.equal(provided_mask, scored_mask)
+        ):
+            raise ValueError(
+                "verification_units.token_mask does not match the draft "
+                "actually scored by verify_canvas."
             )
 
+    def _forward_loss(self, batch: dict[str, Any]) -> torch.Tensor:
+        """Train on the clean target, visible draft, and repair canvas separately."""
         model_inputs = {
             "video_frames": batch.get("video_frames"),
             "audio_features": batch.get("audio_features"),
@@ -342,38 +432,100 @@ class DiffuMERTrainer:
             "transcripts": batch.get("transcripts"),
         }
         enabled = any(self.verifier_loss_weights.values())
-        targets = batch.get("verification_targets")
-        valid_masks = batch.get("verification_supervision_mask")
-        if enabled:
-            if not isinstance(targets, Mapping) or not isinstance(valid_masks, Mapping):
-                raise ValueError(
-                    "Verifier losses require independent verification_targets and "
-                    "verification_supervision_mask mappings."
-                )
+        repair_canvas = repair_mask = None
+        if self.config.lambda_repair > 0:
+            if "repair_canvas" not in batch or "repair_mask" not in batch:
+                raise ValueError("Repair loss requires a repair-enabled collator.")
+            repair_canvas = batch["repair_canvas"]
+            repair_mask = batch["repair_mask"]
+            if (repair_canvas is None) != (repair_mask is None):
+                raise ValueError("repair_canvas and repair_mask must be provided together.")
+
+        conditions = None
+        if enabled or repair_canvas is not None:
             conditions = self.model.encode_conditions(
                 **model_inputs,
                 batch_size=batch["canvas"].input_ids.shape[0],
             )
-            # Both losses use this fresh canvas pass; AVT is encoded only once.
-            outputs = self.model.verify_canvas(conditions, batch["canvas"])
-        else:
-            outputs = self.model(canvas=batch["canvas"], **model_inputs)
-        diffusion_loss = self.loss_fn(
-            logits=outputs.logits,
-            labels=outputs.labels,
-            corruption_mask=corruption_mask,
-            mask_probabilities=mask_probabilities,
-        )
-        if not isinstance(diffusion_loss, torch.Tensor) or diffusion_loss.ndim != 0:
-            raise ValueError("Diffusion loss must be a scalar tensor.")
-        pieces = {
-            name: diffusion_loss.new_zeros(())
-            for name in self.verifier_loss_weights
-        }
+
+        diffusion_loss = None
+        if self.config.lambda_diffusion > 0:
+            corruption_mask = batch.get("corruption_mask")
+            mask_probabilities = batch.get("mask_probabilities")
+            if corruption_mask is None or mask_probabilities is None:
+                raise ValueError("Diffusion loss requires corruption_mask and mask_probabilities.")
+            if conditions is None:
+                outputs = self.model(canvas=batch["canvas"], **model_inputs)
+            else:
+                outputs = self.model.forward_canvas(conditions, batch["canvas"])
+            diffusion_loss = self.loss_fn(
+                logits=outputs.logits,
+                labels=outputs.labels,
+                corruption_mask=corruption_mask,
+                mask_probabilities=mask_probabilities,
+            )
+            if not isinstance(diffusion_loss, torch.Tensor) or diffusion_loss.ndim != 0:
+                raise ValueError("Diffusion loss must be a scalar tensor.")
+
+        repair_loss = None
+        if repair_canvas is not None:
+            corrected = self.model.forward_canvas(conditions, repair_canvas)
+            # Repair locations come from independently annotated edits, so
+            # every supervised repair position is masked with probability one.
+            repair_loss = self.loss_fn(
+                logits=corrected.logits,
+                labels=corrected.labels,
+                corruption_mask=repair_mask,
+                mask_probabilities=corrected.logits.new_ones((corrected.logits.shape[0],)),
+            )
+            if not isinstance(repair_loss, torch.Tensor) or repair_loss.ndim != 0:
+                raise ValueError("Repair loss must be a scalar tensor.")
+
+        reference = diffusion_loss if diffusion_loss is not None else repair_loss
+        if reference is None:
+            reference = self.model.llada_v.get_input_embeddings().weight
+        zero = reference.new_zeros((), dtype=torch.float32)
+        total_loss = zero
+        if diffusion_loss is not None:
+            total_loss = self.config.lambda_diffusion * diffusion_loss
+        if repair_loss is not None:
+            total_loss = total_loss + self.config.lambda_repair * repair_loss.to(total_loss.device)
+
+        pieces = {name: zero for name in self.verifier_loss_weights}
         self._batch_has_verifier_supervision = False
-        total_loss = diffusion_loss
+        self._batch_verifier_supervision = dict.fromkeys(VERIFIER_TASKS, False)
+        targets = batch.get("verification_targets")
+        valid_masks = batch.get("verification_valid_masks")
+        if valid_masks is None:
+            # Compatibility with the first collator-side field name.
+            valid_masks = batch.get("verification_supervision_mask")
         if enabled:
-            scores = outputs.verification_scores
+            if not isinstance(targets, Mapping) or not isinstance(valid_masks, Mapping):
+                raise ValueError(
+                    "Verifier losses require independent verification_targets and "
+                    "verification_valid_masks (or verification_supervision_mask) "
+                    "mappings."
+                )
+            verification_canvas = batch.get("verification_canvas")
+            verification_units = batch.get("verification_units")
+            if verification_canvas is None:
+                raise ValueError(
+                    "Verifier losses require a draft-specific verification_canvas."
+                )
+            if verification_units is None:
+                raise ValueError(
+                    "Verifier losses require verification_units aligned to the "
+                    "verification draft."
+                )
+            verified = self.model.verify_canvas(
+                conditions,
+                verification_canvas,
+            )
+            self._validate_verification_units(
+                verification_units,
+                verified.verification_units,
+            )
+            scores = verified.verification_scores
             if not isinstance(scores, Mapping):
                 raise TypeError("Verifier heads must return a named score mapping.")
             active_targets = {}
@@ -392,9 +544,9 @@ class DiffuMERTrainer:
                     mask = torch.as_tensor(mask, device=target.device, dtype=torch.bool)
                     if mask.shape != target.shape:
                         raise ValueError(f"{name} supervision mask must match target shape.")
-                    self._batch_has_verifier_supervision |= bool(
-                        (mask & target.ne(-100)).any()
-                    )
+                    has_supervision = bool((mask & target.ne(-100)).any())
+                    self._batch_verifier_supervision[name] = has_supervision
+                    self._batch_has_verifier_supervision |= has_supervision
             verifier_losses = self.verifier_loss_fn(
                 predictions=scores,
                 targets=active_targets,
@@ -406,19 +558,12 @@ class DiffuMERTrainer:
                 loss = verifier_losses.get(name)
                 if not isinstance(loss, torch.Tensor) or loss.ndim != 0:
                     raise ValueError(f"{name} verifier loss must be a scalar tensor.")
-                pieces[name] = loss.to(diffusion_loss.device)
-                total_loss = total_loss + weight * pieces[name]
-            # Keep all-empty verifier batches backward-compatible even if the
-            # supplied loss function returns detached zero tensors.
-            score_anchor = next(
-                (value for value in scores.values() if isinstance(value, torch.Tensor)),
-                None,
-            )
-            if score_anchor is not None:
-                total_loss = total_loss + score_anchor.reshape(-1)[:0].float().sum().to(
-                    diffusion_loss.device
-                )
-        components = {"diffusion_loss": diffusion_loss}
+                pieces[name] = loss.to(total_loss.device)
+                if self._batch_verifier_supervision[name]:
+                    total_loss = total_loss + weight * pieces[name]
+        components = {"diffusion_loss": diffusion_loss if diffusion_loss is not None else zero}
+        if self.config.lambda_repair > 0:
+            components["repair_loss"] = repair_loss if repair_loss is not None else zero
         components.update({f"{name}_loss": value for name, value in pieces.items()})
         self.last_loss_components = {
             name: float(value.detach().cpu()) for name, value in components.items()
@@ -450,6 +595,10 @@ class DiffuMERTrainer:
                 name: value / self._loss_component_batches
                 for name, value in self._loss_component_totals.items()
             }
+        if self.model.verifier_heads is not None:
+            payload["verifier_training_status"] = dict(
+                self.verifier_training_status
+            )
         print(json.dumps(payload, ensure_ascii=False), flush=True)
         self._loss_component_totals.clear()
         self._loss_component_batches = 0
@@ -465,7 +614,11 @@ class DiffuMERTrainer:
         self.optimizer.zero_grad(set_to_none=True)
         accumulated_loss = 0.0
         accumulated_microbatches = 0
+        window_has_objective = False
         window_has_verifier_supervision = False
+        window_verifier_supervision = {
+            name: False for name in VERIFIER_TASKS
+        }
         should_stop = self.state.global_step >= self.total_steps
 
         for epoch in range(self.state.epoch, self.config.epochs):
@@ -490,17 +643,31 @@ class DiffuMERTrainer:
                     loss = self._forward_loss(batch)
                     backward_loss = loss / window_size
 
-                self.scaler.scale(backward_loss).backward()
+                has_generator_objective = self.config.train_mode != "verifier" and (
+                    self.config.lambda_diffusion > 0
+                    or (
+                        self.config.lambda_repair > 0
+                        and batch.get("repair_canvas") is not None
+                    )
+                )
+                if has_generator_objective or self._batch_has_verifier_supervision:
+                    if not backward_loss.requires_grad:
+                        raise RuntimeError("Training loss is disconnected from trainable parameters.")
+                    self.scaler.scale(backward_loss).backward()
+                    window_has_objective = True
                 accumulated_loss += float(loss.detach().cpu())
                 accumulated_microbatches += 1
                 window_has_verifier_supervision |= self._batch_has_verifier_supervision
+                for name in VERIFIER_TASKS:
+                    window_verifier_supervision[name] |= (
+                        self._batch_verifier_supervision[name]
+                    )
 
                 if batch_index + 1 != window_end:
                     continue
 
-                if self.config.train_mode == "verifier" and not window_has_verifier_supervision:
-                    # Avoid AdamW weight decay when no verifier annotation is valid.
-                    self.optimizer.zero_grad(set_to_none=True)
+                if not window_has_objective:
+                    # A mixed manifest can have windows with no active labels.
                     self.state.epoch, self.state.batch_in_epoch = self._next_position(
                         epoch, batch_index
                     )
@@ -521,9 +688,21 @@ class DiffuMERTrainer:
                 self.scaler.update()
                 stepped = self.scaler.get_scale() >= old_scale
                 if stepped and window_has_verifier_supervision and verifier_has_gradients:
-                    self.verifier_is_trained = True
-                    self.model.verifier_is_trained = True
+                    for name, supervised in window_verifier_supervision.items():
+                        if supervised:
+                            self.verifier_training_status[name] = True
+                    self.verifier_is_trained = any(
+                        self.verifier_training_status.values()
+                    )
+                    self.model.verifier_training_status = dict(
+                        self.verifier_training_status
+                    )
+                    self.model.verifier_is_trained = self.verifier_is_trained
+                window_has_objective = False
                 window_has_verifier_supervision = False
+                window_verifier_supervision = {
+                    name: False for name in VERIFIER_TASKS
+                }
                 self.optimizer.zero_grad(set_to_none=True)
                 self.state.epoch, self.state.batch_in_epoch = self._next_position(
                     epoch,
@@ -567,10 +746,12 @@ class DiffuMERTrainer:
             name for name, parameter in self.model.named_parameters()
             if parameter.requires_grad
         }
-        # Keep auxiliary weights from earlier stages even when now frozen.
+        # Keep parameters loaded from earlier stages even when now frozen.
+        inherited_backbone_keys = getattr(self.model, "inherited_backbone_keys", ())
         return {
             name: value for name, value in state_dict.items()
             if name in trainable_names
+            or name in inherited_backbone_keys
             or name.startswith(("audio_adapter.", "verifier_heads."))
         }
 
@@ -620,8 +801,12 @@ class DiffuMERTrainer:
                 ),
                 "config": head_config,
                 "is_trained": self.verifier_is_trained,
+                "training_status": dict(self.verifier_training_status),
                 "weights_included": bool(head_state),
-                "trained_weights_included": self.verifier_is_trained and bool(head_state),
+                "trained_weights_included": (
+                    any(self.verifier_training_status.values())
+                    and bool(head_state)
+                ),
             },
         })
 
@@ -780,7 +965,8 @@ class DiffuMERTrainer:
             )
             if head_class != verifier["class"]:
                 raise ValueError("Verifier class differs from the checkpoint.")
-        if verifier["is_trained"] and not verifier["trained_weights_included"]:
+        training_status = _verifier_training_status(verifier)
+        if any(training_status.values()) and not verifier["trained_weights_included"]:
             raise ValueError("Checkpoint marks a trained verifier without its weights.")
 
         snapshot = payload["tokenizer"]
@@ -831,6 +1017,9 @@ class DiffuMERTrainer:
                 if torch.any((token_ids < 0) | (token_ids >= parameter.shape[0])):
                     raise ValueError("Special-token row index is outside the model.")
         model.load_state_dict(payload["model"], strict=False)
+        model.inherited_backbone_keys = frozenset(
+            key for key in saved_keys if key.startswith("llada_v.")
+        )
         with torch.no_grad():
             for parameter, values in row_pairs:
                 if parameter is not None:
@@ -843,7 +1032,10 @@ class DiffuMERTrainer:
         model.context_length = metadata["context_length"]
         model.max_visual_tokens = metadata["max_visual_tokens"]
         model.max_text_tokens = metadata["max_text_tokens"]
-        model.verifier_is_trained = verifier["is_trained"]
+        model.verifier_training_status = training_status
+        model.verifier_is_trained = bool(
+            verifier.get("is_trained", any(training_status.values()))
+        )
         model.model_construction_config = metadata
 
     @classmethod
@@ -859,13 +1051,27 @@ class DiffuMERTrainer:
         verifier_factory receives saved verifier class/config metadata. Callers
         choose model.eval() and torch.inference_mode() themselves.
         """
-        payload = cls._read_checkpoint(checkpoint)
+        return cls._rebuild_model(
+            cls._read_checkpoint(checkpoint),
+            loader_kwargs=loader_kwargs,
+            verifier_factory=verifier_factory,
+        )
+
+    @classmethod
+    def _rebuild_model(
+        cls,
+        payload: dict[str, Any],
+        *,
+        loader_kwargs: Mapping[str, Any] | None = None,
+        verifier_factory: Callable[[dict[str, Any]], nn.Module] | None = None,
+    ) -> DiffuMERModel:
         metadata = payload["model_config"]
         verifier = metadata["verifier"]
         if verifier["present"] and verifier_factory is None:
             raise ValueError("Checkpoint contains a head; provide verifier_factory.")
         loading = dict(metadata["loader_kwargs"])
         loading.update(loader_kwargs or {})
+        effective_loader_kwargs = dict(loading)
         saved_config = dict(metadata["llada_config"])
         # The base weights still have the ORIGINAL vocabulary table shape.
         # Restore the resized table only after loading those base weights.
@@ -893,6 +1099,9 @@ class DiffuMERTrainer:
         if model.llada_v.get_input_embeddings().weight.shape[0] != input_rows:
             model.llada_v.resize_token_embeddings(input_rows)
         cls._restore_model(model, payload)
+        model.model_construction_config = {
+            **metadata, "loader_kwargs": effective_loader_kwargs,
+        }
         return model
 
     def load_checkpoint(
@@ -903,17 +1112,29 @@ class DiffuMERTrainer:
     ) -> None:
         payload = self._read_checkpoint(checkpoint)
         if restore_training_state:
-            if payload["trainer_config"]["train_mode"] != self.config.train_mode:
+            saved_config = payload["trainer_config"]
+            if saved_config["train_mode"] != self.config.train_mode:
                 raise ValueError(
                     "Training mode changed; use restore_training_state=False "
                     "to start a new stage with a fresh optimizer."
+                )
+            if (
+                saved_config.get("lambda_diffusion", 1.0) != self.config.lambda_diffusion
+                or saved_config.get("lambda_repair", 0.0) != self.config.lambda_repair
+            ):
+                raise ValueError(
+                    "Diffusion or repair loss weight changed; initialize a new stage "
+                    "instead of resuming the optimizer."
                 )
             if payload["optimizer_parameter_names"] != self._optimizer_parameter_names():
                 raise ValueError("Optimizer parameter groups differ from the checkpoint.")
         self._restore_model(self.model, payload)
         self.model_config = dict(payload["model_config"])
         self.verifier_config = payload["model_config"]["verifier"]["config"]
-        self.verifier_is_trained = self.model.verifier_is_trained
+        self.verifier_training_status = dict(
+            self.model.verifier_training_status
+        )
+        self.verifier_is_trained = bool(self.model.verifier_is_trained)
         if hasattr(self.collator, "canvas_builder"):
             self.collator.canvas_builder = self.model.canvas_builder
         if not restore_training_state:

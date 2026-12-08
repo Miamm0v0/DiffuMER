@@ -18,6 +18,13 @@ from .diffumer_model import DiffuMERModel
 
 
 VerifierFactory = Callable[[Mapping[str, Any]], nn.Module]
+VERIFIER_TASKS = (
+    "quality",
+    "grounding",
+    "adequacy",
+    "relation",
+    "discrepancy",
+)
 
 _MODEL_CONFIG_KEYS = {
     "model_name_or_path",
@@ -106,13 +113,19 @@ def _validate_verifier_forward(head: nn.Module) -> None:
         parameter.kind == inspect.Parameter.VAR_KEYWORD
         for parameter in signature.parameters.values()
     )
-    if not accepts_kwargs and not {
+    required_context = {
         "attention_mask",
         "block_ids",
-    }.issubset(signature.parameters):
+        "condition_hidden_states",
+        "condition_attention_mask",
+        "modality_spans",
+        "verification_units",
+    }
+    if not accepts_kwargs and not required_context.issubset(signature.parameters):
         raise TypeError(
             "Verifier forward must accept canvas hidden states plus keyword "
-            "arguments attention_mask and block_ids."
+            "arguments for canvas masks, AVT context, modality spans, and "
+            "verification units."
         )
 
 
@@ -287,6 +300,9 @@ def build_model(
             dtype=embedding_weight.dtype,
         )
     model.verifier_is_trained = False
+    model.verifier_training_status = {
+        task: False for task in VERIFIER_TASKS
+    }
 
     actual_adapter = _audio_adapter_config(model.audio_adapter)
     model.model_construction_config = {
@@ -331,6 +347,121 @@ def _verifier_from_checkpoint(metadata: Mapping[str, Any]) -> nn.Module:
     head = _import_module_class(class_path)(**kwargs)
     _validate_verifier_forward(head)
     return head
+
+
+def _validate_existing_verifier_config(
+    model: DiffuMERModel,
+    requested: Mapping[str, Any],
+) -> None:
+    """Reject silently changing an already restored verifier architecture."""
+    if model.verifier_heads is None:
+        raise ValueError("The restored checkpoint has no verifier head.")
+    if not requested["enabled"]:
+        raise ValueError(
+            "The checkpoint already contains verifier heads; they cannot be "
+            "disabled while restoring a training stage."
+        )
+
+    requested_class = requested.get("class_path")
+    actual_class = _qualified_class_name(model.verifier_heads)
+    if requested_class is not None:
+        requested_type = _import_module_class(str(requested_class))
+        resolved_class = (
+            f"{requested_type.__module__}.{requested_type.__qualname__}"
+        )
+        if resolved_class != actual_class:
+            raise ValueError(
+                "Requested verifier class differs from the checkpoint: "
+                f"{resolved_class!r} != {actual_class!r}."
+            )
+
+    saved = getattr(model, "model_construction_config", {}).get("verifier", {})
+    saved_config = saved.get("config", saved) if isinstance(saved, Mapping) else {}
+    saved_kwargs = (
+        saved_config.get("kwargs", {})
+        if isinstance(saved_config, Mapping)
+        else {}
+    )
+    if isinstance(saved_kwargs, Mapping):
+        mismatched = {
+            key: (value, saved_kwargs.get(key))
+            for key, value in requested.get("kwargs", {}).items()
+            if key not in saved_kwargs or saved_kwargs.get(key) != value
+        }
+        if mismatched:
+            raise ValueError(
+                "Requested verifier kwargs differ from the checkpoint: "
+                f"{mismatched}."
+            )
+
+
+def load_model_for_training_stage(
+    checkpoint: str | Path,
+    *,
+    verifier: Mapping[str, Any] | None = None,
+    loader_kwargs: Mapping[str, Any] | None = None,
+    verifier_factory: VerifierFactory | None = None,
+) -> DiffuMERModel:
+    """Restore generation weights and optionally start a new verifier stage.
+
+    Unlike :func:`load_model_for_inference`, this function may attach a newly
+    initialized verifier to a checkpoint that did not contain one. Existing
+    verifier weights are restored strictly and never replaced implicitly.
+    Optimizer/scheduler state is intentionally not restored: a caller starting
+    a new stage must construct a fresh trainer and optimizer.
+    """
+    from diffumer.training2.trainer import DiffuMERTrainer
+
+    payload = DiffuMERTrainer._read_checkpoint(checkpoint)
+    saved_verifier = payload["model_config"]["verifier"]
+    saved_has_verifier = bool(saved_verifier.get("present", False))
+    restore_factory: VerifierFactory | None = None
+    if saved_has_verifier:
+        restore_factory = verifier_factory or _verifier_from_checkpoint
+
+    model = DiffuMERTrainer._rebuild_model(
+        payload,
+        loader_kwargs=loader_kwargs,
+        verifier_factory=restore_factory,
+    )
+
+    requested = _normalize_verifier_config(verifier)
+    if saved_has_verifier:
+        if verifier is not None:
+            _validate_existing_verifier_config(model, requested)
+        saved_construction = saved_verifier.get("config")
+        if not isinstance(saved_construction, Mapping):
+            raise ValueError(
+                "Checkpoint verifier metadata lacks its construction config."
+            )
+        construction = dict(getattr(model, "model_construction_config", {}))
+        construction["verifier"] = dict(saved_construction)
+        model.model_construction_config = construction
+        return model
+    if not requested["enabled"]:
+        return model
+
+    hidden_size = int(model.llada_v.config.hidden_size)
+    head = _build_verifier_head(
+        requested,
+        hidden_size=hidden_size,
+        factory=verifier_factory,
+    )
+    if head is None:
+        raise RuntimeError("Enabled verifier configuration produced no head.")
+    embedding_weight = model.llada_v.get_input_embeddings().weight
+    model.verifier_heads = head.to(
+        device=embedding_weight.device,
+        dtype=embedding_weight.dtype,
+    )
+    model.verifier_is_trained = False
+    model.verifier_training_status = {
+        task: False for task in VERIFIER_TASKS
+    }
+    construction = dict(getattr(model, "model_construction_config", {}))
+    construction["verifier"] = requested
+    model.model_construction_config = construction
+    return model
 
 
 def load_model_for_inference(

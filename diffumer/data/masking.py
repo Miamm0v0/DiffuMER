@@ -18,22 +18,34 @@ from diffumer.model.canvas import CanvasBatch
 
 @dataclass(frozen=True, slots=True)
 class MaskingConfig:
-    """Configuration for continuous-time masked diffusion corruption.
+    """Choose one training corruption strategy per sample.
 
     The default schedule follows LLaDA-V training:
 
         t ~ Uniform(0, 1)
         p_mask(t) = eps + (1 - eps) * t
 
-    Only supervised output positions are eligible for masking.
+    The two structured probabilities are opt-in. The remaining probability
+    uses the token schedule above, preserving the original default.
     """
 
     eps: float = 1e-3
     ensure_at_least_one_mask: bool = True
+    block_mask_probability: float = 0.0
+    full_mask_probability: float = 0.0
 
     def __post_init__(self) -> None:
         if not 0.0 <= self.eps < 1.0:
             raise ValueError(f"eps must be in [0, 1), got {self.eps}.")
+        if not (
+            0.0 <= self.block_mask_probability <= 1.0
+            and 0.0 <= self.full_mask_probability <= 1.0
+            and self.block_mask_probability + self.full_mask_probability <= 1.0
+        ):
+            raise ValueError(
+                "block_mask_probability and full_mask_probability must each "
+                "lie in [0, 1] and sum to at most 1."
+            )
 
 
 @dataclass(slots=True)
@@ -44,6 +56,31 @@ class MaskingResult:
     timesteps: torch.Tensor
     mask_probabilities: torch.Tensor
     corruption_mask: torch.Tensor
+
+
+@dataclass(frozen=True, slots=True)
+class VerificationDraftMaskingConfig:
+    """Optional masking for a separately annotated verifier draft.
+
+    The default keeps the supplied draft intact. A positive probability may
+    hide unannotated draft tokens, while ``preserve_visible_mask`` passed to
+    :func:`construct_verification_draft` keeps every scored unit visible. This
+    operation is independent of the forward diffusion corruption above.
+    """
+
+    mask_probability: float = 0.0
+
+    def __post_init__(self) -> None:
+        if not 0.0 <= self.mask_probability <= 1.0:
+            raise ValueError(
+                "verification mask_probability must lie in [0, 1]."
+            )
+
+
+@dataclass(slots=True)
+class VerificationDraftResult:
+    canvas: CanvasBatch
+    hidden_mask: torch.Tensor
 
 
 def linear_mask_probability(
@@ -147,9 +184,13 @@ def corrupt_canvas(
 ) -> MaskingResult:
     """Construct S_t by replacing supervised target tokens with MDM masks.
 
-    Boundary tokens, unsupervised blocks, and unused canvas slots are never
-    corrupted. ``labels`` retain clean S_0 targets so the training loss can be
-    computed only on ``corruption_mask`` positions.
+    Token masking replaces only supervised positions. Block masking chooses
+    one supervised block uniformly and masks all its content slots. Full
+    masking masks all output slots, as in the generation canvas. The latter
+    two include unused slots so the input does not reveal the target length.
+    Boundary tokens stay visible. ``corruption_mask`` selects only masked,
+    supervised positions for the loss, using probabilities conditional on
+    the chosen strategy.
 
     Args:
         clean_canvas:
@@ -159,8 +200,9 @@ def corrupt_canvas(
         config:
             Masking schedule configuration.
         timesteps:
-            Optional scalar or ``[batch]`` tensor. If omitted, one continuous
-            diffusion time is sampled independently for each sample.
+            Optional scalar or ``[batch]`` tensor for the token schedule.
+            If omitted, times are sampled independently for each sample.
+            Structured modes do not use the sampled times.
         generator:
             Optional PyTorch random generator.
 
@@ -211,15 +253,43 @@ def corrupt_canvas(
         eps=config.eps,
     )
 
-    # Only clean target tokens with trusted supervision are corruptible.
-    # This is important because current MER-Caption+ data supervises R and Y
-    # but leaves E_v/E_a/E_t unannotated.
+    output_mask = clean_canvas.output_mask.bool()
     candidate_mask = (
-        clean_canvas.output_mask.bool()
+        output_mask
         & clean_canvas.supervision_mask.bool()
         & clean_canvas.attention_mask.bool()
         & clean_canvas.labels.ne(-100)
     )
+
+    input_mask = torch.zeros_like(output_mask)
+    token_candidates = candidate_mask
+    block_cutoff = config.block_mask_probability
+    full_cutoff = block_cutoff + config.full_mask_probability
+    if full_cutoff > 0.0:
+        strategy_draws = torch.rand(
+            batch_size,
+            device=device,
+            dtype=torch.float32,
+            generator=generator,
+        )
+        block_samples = strategy_draws < block_cutoff
+        full_samples = ~block_samples & (strategy_draws < full_cutoff)
+        token_candidates = candidate_mask & ~(block_samples | full_samples).unsqueeze(1)
+
+        input_mask[full_samples] = output_mask[full_samples]
+        mask_probabilities[full_samples] = 1.0
+
+        for index in block_samples.nonzero(as_tuple=True)[0].tolist():
+            block_ids = clean_canvas.block_ids[index]
+            supervised_blocks = block_ids[candidate_mask[index]].unique()
+            num_blocks = supervised_blocks.numel()
+            if num_blocks == 0:
+                continue
+            choice = torch.randint(num_blocks, (), device=device, generator=generator)
+            selected_block = supervised_blocks[choice]
+            input_mask[index] = output_mask[index] & block_ids.eq(selected_block)
+            # Each supervised token is masked when its block is chosen.
+            mask_probabilities[index] = 1.0 / num_blocks
 
     random_values = torch.rand(
         reference_shape,
@@ -228,23 +298,105 @@ def corrupt_canvas(
         generator=generator,
     )
 
-    corruption_mask = (
+    token_mask = (
         random_values < mask_probabilities.unsqueeze(1)
-    ) & candidate_mask
+    ) & token_candidates
 
     if config.ensure_at_least_one_mask:
         _ensure_one_mask_per_supervised_sample(
-            corruption_mask,
-            candidate_mask,
+            token_mask,
+            token_candidates,
             generator=generator,
         )
 
+    input_mask |= token_mask
     noisy_canvas = _clone_canvas(clean_canvas)
-    noisy_canvas.input_ids[corruption_mask] = int(mask_token_id)
+    noisy_canvas.input_ids[input_mask] = int(mask_token_id)
 
     return MaskingResult(
         canvas=noisy_canvas,
         timesteps=timesteps,
         mask_probabilities=mask_probabilities,
-        corruption_mask=corruption_mask,
+        corruption_mask=input_mask & candidate_mask,
     )
+
+
+def construct_verification_draft(
+    source_canvas: CanvasBatch,
+    *,
+    mask_token_id: int,
+    preserve_visible_mask: torch.Tensor | None = None,
+    config: VerificationDraftMaskingConfig | None = None,
+    generator: torch.Generator | None = None,
+) -> VerificationDraftResult:
+    """Build a partially visible draft without changing diffusion masking.
+
+    ``source_canvas`` must already encode the draft text that was independently
+    annotated. This function never consults the clean target and therefore
+    cannot invent semantic labels from token equality. Positions selected by
+    ``preserve_visible_mask`` are guaranteed to stay visible; the collator uses
+    this for every annotated unit and relation endpoint, including known bad
+    spans that verifier training needs to observe.
+    """
+    config = config or VerificationDraftMaskingConfig()
+    shape = source_canvas.input_ids.shape
+    if source_canvas.input_ids.ndim != 2:
+        raise ValueError("verification source canvas must have shape [B, L].")
+    for name in (
+        "attention_mask",
+        "labels",
+        "output_mask",
+        "supervision_mask",
+        "block_ids",
+    ):
+        if getattr(source_canvas, name).shape != shape:
+            raise ValueError(
+                f"source_canvas.{name} must have shape {tuple(shape)}."
+            )
+
+    if preserve_visible_mask is None:
+        preserve_visible_mask = torch.zeros(
+            shape,
+            dtype=torch.bool,
+            device=source_canvas.input_ids.device,
+        )
+    else:
+        preserve_visible_mask = torch.as_tensor(
+            preserve_visible_mask,
+            dtype=torch.bool,
+            device=source_canvas.input_ids.device,
+        )
+        if preserve_visible_mask.shape != shape:
+            raise ValueError(
+                "preserve_visible_mask must match verification canvas shape."
+            )
+
+    visible_content = (
+        source_canvas.output_mask.bool()
+        & source_canvas.supervision_mask.bool()
+        & source_canvas.attention_mask.bool()
+        & source_canvas.labels.ne(-100)
+    )
+    if torch.any(preserve_visible_mask & ~visible_content):
+        raise ValueError(
+            "preserve_visible_mask selects a boundary, MASK, or unused tail."
+        )
+
+    if config.mask_probability == 0.0:
+        hidden_mask = torch.zeros_like(visible_content)
+    else:
+        random_values = torch.rand(
+            shape,
+            dtype=torch.float32,
+            device=source_canvas.input_ids.device,
+            generator=generator,
+        )
+        hidden_mask = (
+            visible_content
+            & ~preserve_visible_mask
+            & random_values.lt(config.mask_probability)
+        )
+
+    canvas = source_canvas.clone()
+    canvas.input_ids[hidden_mask] = int(mask_token_id)
+    return VerificationDraftResult(canvas=canvas, hidden_mask=hidden_mask)

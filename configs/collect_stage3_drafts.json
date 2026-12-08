@@ -1,0 +1,22 @@
+{
+  "seed": 42,
+  "model": {},
+  "data": {
+    "manifest_path": "../data/processed/mer2025_weak_supervision/train.hubert.jsonl",
+    "split": "train",
+    "require_audio_features": true,
+    "batch_size": 1
+  },
+  "policy": {
+    "num_steps": 32,
+    "evidence_only_steps": 4
+  },
+  "sampler": {
+    "temperature": 0.0,
+    "use_verifier": false
+  },
+  "output": {
+    "output_dir": "../outputs/stage3_drafts",
+    "save_traces": false
+  }
+}

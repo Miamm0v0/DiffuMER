@@ -13,7 +13,8 @@ from diffumer.data.schema import TARGET_BLOCKS
 from diffumer.model.canvas import CanvasBatch, CanvasBuilder
 from diffumer.model.diffumer_model import ConditionBatch, DiffuMERModel
 
-from .policy import InferencePolicy, PositionSelection
+from .policy import InferencePolicy, PositionSelection, RevisionSelection
+from .verifier import Metrics, evaluate
 
 
 @dataclass(frozen=True, slots=True)
@@ -24,8 +25,6 @@ class SamplerConfig:
     use_verifier: bool = False
     verifier_start_step: int | None = None
     verifier_every_steps: int = 1
-    quality_scores_are_logits: bool = True
-    quality_score_key: str = "quality"
     extra_forbidden_token_ids: tuple[int, ...] = ()
 
     def __post_init__(self) -> None:
@@ -35,8 +34,6 @@ class SamplerConfig:
             raise ValueError("verifier_start_step must be non-negative or None.")
         if self.verifier_every_steps <= 0:
             raise ValueError("verifier_every_steps must be positive.")
-        if not self.quality_score_key:
-            raise ValueError("quality_score_key cannot be empty.")
         if any(token_id < 0 for token_id in self.extra_forbidden_token_ids):
             raise ValueError("extra_forbidden_token_ids cannot contain negatives.")
         if len(set(self.extra_forbidden_token_ids)) != len(
@@ -47,12 +44,18 @@ class SamplerConfig:
 
 @dataclass(slots=True)
 class SamplerState:
-    """Canvas and revision history required to resume at ``next_step``."""
+    """Canvas and revision history required to resume at ``next_step``.
+
+    ``span_refill_mask`` marks pending positions where EOS would truncate a
+    locally revised block. Whole-block revisions can choose a new length.
+    """
 
     canvas: CanvasBatch
     remask_counts: torch.Tensor
     last_remask_steps: torch.Tensor
+    revision_reserve: torch.Tensor | None = None
     next_step: int = 0
+    span_refill_mask: torch.Tensor | None = None
 
     @classmethod
     def from_canvas(cls, canvas: CanvasBatch) -> "SamplerState":
@@ -64,6 +67,11 @@ class SamplerState:
             last_remask_steps=torch.full(
                 shape,
                 -1,
+                dtype=torch.long,
+                device=device,
+            ),
+            revision_reserve=torch.zeros(
+                shape[0],
                 dtype=torch.long,
                 device=device,
             ),
@@ -82,9 +90,22 @@ class StepTrace:
     masked_before: torch.Tensor
     masked_after: torch.Tensor
     verification_scores: torch.Tensor | dict[str, torch.Tensor] | None
+    revisions: tuple["RevisionTrace", ...]
     canvas: CanvasBatch
     finished: torch.Tensor
     stop_reason: str | None
+
+
+@dataclass(frozen=True, slots=True)
+class RevisionTrace:
+    """One applied semantic revision with canvas-local token positions."""
+
+    batch_index: int
+    block_name: str
+    token_indices: tuple[int, ...]
+    trigger_reasons: tuple[str, ...]
+    metrics: Metrics
+    revision_scope: str
 
 
 @dataclass(frozen=True, slots=True)
@@ -142,6 +163,20 @@ def _validate_state(state: SamplerState, policy: InferencePolicy) -> None:
             raise TypeError(f"{name} must use an integer dtype.")
     if torch.any(state.remask_counts < 0):
         raise ValueError("remask_counts cannot be negative.")
+    if state.span_refill_mask is not None and (
+        state.span_refill_mask.shape != shape or state.span_refill_mask.dtype != torch.bool
+    ):
+        raise ValueError("span_refill_mask must be a boolean tensor matching the canvas.")
+    if state.revision_reserve is not None:
+        if (
+            state.revision_reserve.ndim != 1
+            or state.revision_reserve.shape[0] != shape[0]
+            or state.revision_reserve.is_floating_point()
+            or state.revision_reserve.is_complex()
+        ):
+            raise ValueError("revision_reserve must be an integer [batch] tensor.")
+        if torch.any(state.revision_reserve < 0):
+            raise ValueError("revision_reserve cannot be negative.")
     if state.next_step < 0 or state.next_step >= policy.config.num_steps:
         raise ValueError("Sampler state has no valid next diffusion step.")
 
@@ -184,6 +219,7 @@ def _predict_masked_tokens(
     builder: CanvasBuilder,
     config: SamplerConfig,
     generator: torch.Generator | None,
+    span_refill_mask: torch.Tensor | None = None,
 ) -> tuple[torch.Tensor, torch.Tensor]:
     if logits.ndim != 3 or logits.shape[:2] != masked_positions.shape:
         raise ValueError("Model logits must align with the canvas.")
@@ -211,6 +247,12 @@ def _predict_masked_tokens(
         candidate_logits.shape[-1],
     )
     candidate_logits[:, forbidden] = -torch.inf
+    eos_token_id = builder.token_ids.eos
+    if span_refill_mask is not None and eos_token_id not in forbidden:
+        protected_rows = span_refill_mask.to(device=logits.device)[masked]
+        if len(forbidden) == candidate_logits.shape[-1] - 1 and torch.any(protected_rows):
+            raise ValueError("Span refill requires an allowed token other than EOS.")
+        candidate_logits[protected_rows, eos_token_id] = -torch.inf
 
     if config.temperature == 0.0:
         chosen_logits, chosen_ids = candidate_logits.max(dim=-1)
@@ -262,6 +304,68 @@ def _apply_eos_tails(
     return tail_mask
 
 
+def apply_revisions(
+    *,
+    canvas: CanvasBatch,
+    plan: RevisionSelection,
+    builder: CanvasBuilder,
+    span_refill_mask: torch.Tensor | None = None,
+) -> PositionSelection:
+    """Apply selected atomic units and return positions newly changed to MASK.
+
+    Span revisions affect exactly the unit tokens. Block revisions reopen the
+    complete content slice, including its previous EOS and inactive PAD tail,
+    so regenerated text is not constrained by the old block length.
+    If supplied, update ``span_refill_mask`` in place to track both scopes.
+    """
+    if canvas.input_ids.ndim != 2:
+        raise ValueError("canvas.input_ids must have shape [batch, canvas_length].")
+    if span_refill_mask is not None and (
+        span_refill_mask.shape != canvas.input_ids.shape
+        or span_refill_mask.dtype != torch.bool
+        or span_refill_mask.device != canvas.input_ids.device
+    ):
+        raise ValueError("span_refill_mask must be boolean and align with the canvas.")
+    changed = torch.zeros_like(canvas.input_ids, dtype=torch.bool)
+    for selected in plan.selected:
+        unit = selected.candidate.unit
+        if not 0 <= unit.batch_index < canvas.input_ids.shape[0]:
+            raise ValueError("Revision unit has an invalid batch_index.")
+        if unit.scope == "span":
+            expected_indices = tuple(unit.token_indices)
+        elif unit.scope == "block":
+            if unit.block_name not in builder.layout.block_slices:
+                raise KeyError(f"Unknown revision block: {unit.block_name}")
+            block_slice = builder.layout.block_slices[unit.block_name]
+            expected_indices = tuple(range(block_slice.start, block_slice.stop))
+        else:
+            raise ValueError(f"Unknown revision scope: {unit.scope!r}")
+        if expected_indices != selected.revision_token_indices:
+            raise ValueError("Revision plan token indices do not match its unit scope.")
+        if not expected_indices:
+            continue
+
+        positions = torch.tensor(
+            expected_indices,
+            dtype=torch.long,
+            device=canvas.input_ids.device,
+        )
+        batch_index = unit.batch_index
+        newly_changed = (
+            canvas.input_ids[batch_index, positions].ne(builder.token_ids.mask)
+            | ~canvas.attention_mask[batch_index, positions].to(dtype=torch.bool)
+        )
+        changed[batch_index, positions[newly_changed]] = True
+        canvas.input_ids[batch_index, positions] = builder.token_ids.mask
+        canvas.attention_mask[batch_index, positions] = True
+        canvas.labels[batch_index, positions] = -100
+        canvas.supervision_mask[batch_index, positions] = False
+        if span_refill_mask is not None:
+            span_refill_mask[batch_index, positions] = unit.scope == "span"
+
+    return PositionSelection.from_mask(changed)
+
+
 def _verification_is_due(
     step_index: int,
     policy: InferencePolicy,
@@ -282,59 +386,6 @@ def _verification_is_due(
     )
 
 
-def _remasking_enabled(policy: InferencePolicy) -> bool:
-    return (
-        policy.config.remask_score_threshold is not None
-        and policy.config.remask_budget_per_step > 0
-        and policy.config.max_remasks_per_position > 0
-    )
-
-
-def _quality_keep_scores(
-    scores: torch.Tensor | Mapping[str, torch.Tensor],
-    *,
-    config: SamplerConfig,
-    canvas_shape: torch.Size,
-) -> torch.Tensor:
-    if isinstance(scores, Mapping):
-        if config.quality_score_key not in scores:
-            raise KeyError(
-                "Verifier remasking requires a canvas-aligned quality score "
-                f"named {config.quality_score_key!r}."
-            )
-        quality = scores[config.quality_score_key]
-    else:
-        quality = scores
-    if not isinstance(quality, torch.Tensor):
-        raise TypeError("Verifier quality scores must be a tensor.")
-    if quality.ndim == 3 and quality.shape[-1] == 1:
-        quality = quality.squeeze(-1)
-    if quality.shape != canvas_shape:
-        raise ValueError(
-            "Verifier quality scores must have shape [batch, canvas_length]."
-        )
-    quality = quality.float()
-    if config.quality_scores_are_logits:
-        return quality.sigmoid()
-    if torch.any(~torch.isfinite(quality)) or torch.any((quality < 0) | (quality > 1)):
-        raise ValueError("Verifier keep scores must be finite probabilities in [0, 1].")
-    return quality
-
-
-def _visible_quality_positions(
-    canvas: CanvasBatch,
-    builder: CanvasBuilder,
-) -> torch.Tensor:
-    token_ids = canvas.input_ids
-    return (
-        canvas.output_mask.to(dtype=torch.bool)
-        & canvas.attention_mask.to(dtype=torch.bool)
-        & token_ids.ne(builder.token_ids.mask)
-        & token_ids.ne(builder.token_ids.eos)
-        & token_ids.ne(builder.token_ids.pad)
-    )
-
-
 def _step_impl(
     model: DiffuMERModel,
     conditions: ConditionBatch,
@@ -351,6 +402,11 @@ def _step_impl(
     canvas = state.canvas.to(model_device).clone()
     remask_counts = state.remask_counts.to(model_device).clone()
     last_remask_steps = state.last_remask_steps.to(model_device).clone()
+    span_refill_mask = (
+        state.span_refill_mask.to(model_device).clone()
+        if state.span_refill_mask is not None
+        else None
+    )
 
     masked_before_mask = _masked_positions(canvas, builder.token_ids.mask)
     if not torch.any(masked_before_mask):
@@ -364,12 +420,30 @@ def _step_impl(
         builder=builder,
         config=config,
         generator=generator,
+        span_refill_mask=span_refill_mask,
+    )
+    final_step = step_index == policy.config.num_steps - 1
+    verification_due = _verification_is_due(step_index, policy, config)
+    pending_revision_reserve = (
+        torch.zeros(
+            canvas.input_ids.shape[0],
+            dtype=torch.long,
+            device=model_device,
+        )
+        if state.revision_reserve is None
+        else state.revision_reserve.to(model_device)
+    )
+    revision_reserve = (
+        pending_revision_reserve
+        if verification_due and not final_step
+        else 0
     )
     unmasked = policy.select_unmask(
         confidences,
         masked_before_mask,
         step=step_index,
         block_ids=canvas.block_ids,
+        revision_reserve=revision_reserve,
     )
     if torch.any(unmasked.mask):
         canvas.input_ids[unmasked.mask] = predicted_ids[unmasked.mask]
@@ -378,36 +452,70 @@ def _step_impl(
 
     verification_scores: torch.Tensor | Mapping[str, torch.Tensor] | None = None
     remasked = _empty_selection(canvas.input_ids)
-    final_step = step_index == policy.config.num_steps - 1
-    if _verification_is_due(step_index, policy, config):
+    revision_traces: tuple[RevisionTrace, ...] = ()
+    next_revision_reserve = pending_revision_reserve.clone()
+    if verification_due:
+        next_revision_reserve.zero_()
         verified = model.verify_canvas(conditions, canvas)
         verification_scores = verified.verification_scores
         if verification_scores is None:
             raise RuntimeError("Verifier returned no scores.")
         # Never create fresh MASKs after the final forward pass.
-        if not final_step and _remasking_enabled(policy):
-            keep_scores = _quality_keep_scores(
-                verification_scores,
-                config=config,
-                canvas_shape=canvas.input_ids.shape,
+        if (
+            not final_step
+            and policy.config.revision_token_budget_per_step > 0
+            and policy.config.max_remasks_per_position > 0
+        ):
+            candidates = evaluate(
+                canvas=canvas,
+                output=verified,
             )
-            remasked = policy.select_remask(
-                keep_scores,
-                _visible_quality_positions(canvas, builder),
+            plan = policy.select_revisions(
+                candidates=candidates,
+                canvas=canvas,
                 step=step_index,
                 remask_counts=remask_counts,
                 last_remask_steps=last_remask_steps,
-                protected_positions=eos_tail_mask,
+                masked_positions=_masked_positions(
+                    canvas,
+                    builder.token_ids.mask,
+                ),
+            )
+            if plan.selected and span_refill_mask is None:
+                span_refill_mask = torch.zeros_like(canvas.output_mask, dtype=torch.bool)
+            remasked = apply_revisions(
+                canvas=canvas,
+                plan=plan,
+                builder=builder,
+                span_refill_mask=span_refill_mask,
             )
             if torch.any(remasked.mask):
-                canvas.input_ids[remasked.mask] = builder.token_ids.mask
-                canvas.attention_mask[remasked.mask] = True
-                canvas.labels[remasked.mask] = -100
-                canvas.supervision_mask[remasked.mask] = False
                 remask_counts[remasked.mask] += 1
                 last_remask_steps[remasked.mask] = step_index
+            revision_traces = tuple(
+                RevisionTrace(
+                    batch_index=selected.candidate.unit.batch_index,
+                    block_name=selected.candidate.unit.block_name,
+                    token_indices=selected.revision_token_indices,
+                    trigger_reasons=selected.reasons,
+                    metrics=selected.metrics,
+                    revision_scope=selected.candidate.unit.scope,
+                )
+                for selected in plan.selected
+            )
+            for deferred in plan.deferred:
+                batch_index = deferred.candidate.unit.batch_index
+                next_revision_reserve[batch_index] = max(
+                    int(next_revision_reserve[batch_index].item()),
+                    min(
+                        deferred.token_cost,
+                        policy.config.revision_token_budget_per_step,
+                    ),
+                )
 
     masked_after_mask = _masked_positions(canvas, builder.token_ids.mask)
+    if span_refill_mask is not None:
+        span_refill_mask &= masked_after_mask
     masked_after = masked_after_mask.sum(dim=1, dtype=torch.long)
     finished = masked_after.eq(0)
     stop_reason = None
@@ -420,7 +528,9 @@ def _step_impl(
         canvas=canvas,
         remask_counts=remask_counts,
         last_remask_steps=last_remask_steps,
+        revision_reserve=next_revision_reserve,
         next_step=step_index + 1,
+        span_refill_mask=span_refill_mask,
     )
     trace = StepTrace(
         step=step_index,
@@ -430,6 +540,7 @@ def _step_impl(
         masked_before=masked_before.detach().cpu().clone(),
         masked_after=masked_after.detach().cpu().clone(),
         verification_scores=_scores_to_cpu(verification_scores),
+        revisions=revision_traces,
         canvas=canvas.to("cpu").clone(),
         finished=finished.detach().cpu().clone(),
         stop_reason=stop_reason,

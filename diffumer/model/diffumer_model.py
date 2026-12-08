@@ -10,7 +10,12 @@ import torch.nn.functional as F
 from torch import nn
 
 from .audio_adapter import AudioAdapter
-from .canvas import CanvasBatch, CanvasBuilder, CanvasConfig
+from .canvas import (
+    CanvasBatch,
+    CanvasBuilder,
+    CanvasConfig,
+    VerificationUnitBatch,
+)
 
 
 @dataclass(slots=True)
@@ -41,6 +46,7 @@ class DiffuMEROutput:
     full_hidden_states: torch.Tensor | None = None
     backbone_outputs: Any | None = None
     verification_scores: torch.Tensor | dict[str, torch.Tensor] | None = None
+    verification_units: VerificationUnitBatch | None = None
 
 
 class DiffuMERModel(nn.Module):
@@ -656,6 +662,7 @@ class DiffuMERModel(nn.Module):
         conditions: ConditionBatch,
         canvas: CanvasBatch,
         *,
+        verification_units: VerificationUnitBatch | None = None,
         output_attentions: bool = False,
         output_hidden_states: bool = False,
         return_full_hidden_states: bool = False,
@@ -664,9 +671,10 @@ class DiffuMERModel(nn.Module):
         """Forward a draft canvas, then score its canvas-aligned hidden states.
 
         Register an nn.Module as verifier_heads before semantic verification.
-        Its forward receives hidden states plus keyword arguments
-        attention_mask and block_ids, both indexed relative to the canvas,
-        and returns a score tensor or a dictionary of score tensors.
+        Its forward receives canvas hidden states, AVT condition hidden states,
+        canvas-local masks/block IDs, modality spans, and verification units.
+        Scores remain a tensor dictionary; thresholds and remasking are not
+        performed here.
         """
         if self.verifier_heads is None:
             raise RuntimeError(
@@ -679,17 +687,48 @@ class DiffuMERModel(nn.Module):
             canvas,
             output_attentions=output_attentions,
             output_hidden_states=output_hidden_states,
-            return_full_hidden_states=return_full_hidden_states,
+            # Verifier branches need the post-backbone AVT context even when
+            # callers do not request that large tensor in the returned output.
+            return_full_hidden_states=True,
             return_backbone_outputs=return_backbone_outputs,
         )
+        if output.full_hidden_states is None:
+            raise RuntimeError("Backbone did not return hidden states for verification.")
+        condition_length = conditions.embeddings.shape[1]
+        if verification_units is None:
+            verification_units = self.canvas_builder.build_verification_units(canvas)
+        elif tuple(verification_units.token_mask.shape) != (
+            len(verification_units.units),
+            canvas.input_ids.shape[1],
+        ):
+            raise ValueError(
+                "verification_units must contain a [unit, canvas_length] token mask."
+            )
+        if any(
+            unit.batch_index < 0
+            or unit.batch_index >= canvas.input_ids.shape[0]
+            for unit in verification_units.units
+        ):
+            raise ValueError("verification_units contains an invalid batch index.")
         scores = self.verifier_heads(
             output.canvas_hidden_states,
             attention_mask=output.canvas_attention_mask,
             block_ids=canvas.block_ids.to(output.canvas_hidden_states.device),
+            condition_hidden_states=output.full_hidden_states[:, :condition_length],
+            condition_attention_mask=conditions.attention_mask.to(
+                output.canvas_hidden_states.device
+            ),
+            modality_spans=conditions.modality_spans,
+            verification_units=verification_units.to(
+                output.canvas_hidden_states.device
+            ),
         )
         if scores is None:
             raise RuntimeError("verifier_heads returned no verification scores.")
         output.verification_scores = scores
+        output.verification_units = verification_units
+        if not return_full_hidden_states:
+            output.full_hidden_states = None
         return output
 
     def forward(

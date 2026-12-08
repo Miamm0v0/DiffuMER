@@ -3,8 +3,6 @@
 from __future__ import annotations
 
 import argparse
-import importlib
-import inspect
 import json
 import sys
 from collections.abc import Mapping
@@ -26,10 +24,9 @@ if LLADA_SOURCE.is_dir() and str(LLADA_SOURCE) not in sys.path:
 
 from diffumer.data.collator import DiffuMERDataCollator
 from diffumer.data.dataset import DiffuMERDataset
-from diffumer.data.masking import MaskingConfig
-from diffumer.model.audio_adapter import AudioAdapter
-from diffumer.model.canvas import CanvasConfig
+from diffumer.data.masking import MaskingConfig, VerificationDraftMaskingConfig
 from diffumer.model.diffumer_model import DiffuMERModel
+from diffumer.model.loading import build_model, load_model_for_training_stage
 from diffumer.training2.trainer import (
     DiffuMERTrainer,
     TrainerConfig,
@@ -91,31 +88,6 @@ def _normalize_verifier_config(value: Any) -> dict[str, Any]:
     return {"enabled": enabled, "class_path": class_path, "kwargs": dict(kwargs)}
 
 
-def _resolve_verifier_class(config: dict[str, Any]) -> type[torch.nn.Module] | None:
-    if not config["enabled"]:
-        return None
-    module_name, class_name = config["class_path"].rsplit(".", 1)
-    try:
-        head_class = getattr(importlib.import_module(module_name), class_name)
-    except (ImportError, AttributeError) as exc:
-        raise ImportError(
-            f"Verifier head implementation is unavailable: {config['class_path']}."
-        ) from exc
-    if not inspect.isclass(head_class) or not issubclass(head_class, torch.nn.Module):
-        raise TypeError("model.verifier.class_path must identify an nn.Module class.")
-    signature = inspect.signature(head_class.forward)
-    accepts_kwargs = any(
-        parameter.kind == inspect.Parameter.VAR_KEYWORD
-        for parameter in signature.parameters.values()
-    )
-    if not accepts_kwargs and not {"attention_mask", "block_ids"}.issubset(signature.parameters):
-        raise TypeError(
-            "Verifier forward must accept canvas hidden states plus keyword "
-            "arguments attention_mask and block_ids, returning a score mapping."
-        )
-    return head_class
-
-
 def _validate_verifier_supervision(
     dataset: DiffuMERDataset,
     collator: DiffuMERDataCollator,
@@ -137,7 +109,7 @@ def _validate_verifier_supervision(
             "Extend that data interface before enabling the head; ordinary "
             "E-R-Y targets are not semantic verifier annotations."
         )
-    names = {"quality", "grounding", "adequacy", "relation"}
+    names = {"quality", "grounding", "adequacy", "relation", "discrepancy"}
     _reject_unknown(dict(targets), names, "verification_targets")
     _reject_unknown(dict(masks), names, "verification_supervision_mask")
     for name in names:
@@ -160,126 +132,22 @@ def _resolve_required_path(value: str, base_dir: Path) -> str:
     return str(path.resolve())
 
 
-def _resolve_local_model_path(value: str, base_dir: Path) -> str:
-    candidate = Path(value).expanduser()
-    if candidate.is_absolute():
-        return str(candidate)
-    relative_candidate = base_dir / candidate
-    if relative_candidate.exists() or value.startswith("."):
-        return str(relative_candidate.resolve())
-    return value
-
-
 def _build_model(
     raw_config: dict[str, Any],
     *,
     config_dir: Path,
     train_mode: str,
 ) -> DiffuMERModel:
-    model_config = dict(raw_config)
-    _reject_unknown(
-        model_config,
-        {
-            "model_name_or_path",
-            "model_base",
-            "model_name",
-            "hubert_hidden_size",
-            "max_visual_tokens",
-            "max_text_tokens",
-            "canvas",
-            "audio_adapter",
-            "verifier",
-            "loader_kwargs",
-        },
-        "model",
-    )
-
-    canvas_config = CanvasConfig(**model_config.pop("canvas", {}))
-    adapter_config = dict(model_config.pop("audio_adapter", {}))
-    verifier_config = _normalize_verifier_config(model_config.pop("verifier", {}))
     if train_mode not in TRAIN_MODES:
         raise ValueError(f"Unsupported train_mode: {train_mode}")
+    verifier_config = _normalize_verifier_config(raw_config.get("verifier", {}))
     if train_mode == "verifier" and not verifier_config["enabled"]:
         raise ValueError("train_mode='verifier' requires model.verifier.enabled=true.")
-    # Fail before loading the base model when a requested head is unavailable.
-    verifier_class = _resolve_verifier_class(verifier_config)
-    loader_kwargs = dict(model_config.pop("loader_kwargs", {}))
-    model_name_or_path = str(
-        model_config.pop("model_name_or_path", "GSAI-ML/LLaDA-V")
-    )
-    model_name_or_path = _resolve_local_model_path(
-        model_name_or_path,
-        config_dir,
-    )
-    model_base = model_config.pop("model_base", None)
-    if model_base is not None:
-        model_base = _resolve_local_model_path(str(model_base), config_dir)
-
-    hubert_hidden_size = int(model_config.pop("hubert_hidden_size", 768))
-    model_name = str(model_config.pop("model_name", "llava_llada"))
-    max_visual_tokens = model_config.pop("max_visual_tokens", None)
-    max_text_tokens = int(model_config.pop("max_text_tokens", 512))
-    model = DiffuMERModel.from_pretrained(
-        model_name_or_path=model_name_or_path,
-        model_base=model_base,
-        model_name=model_name,
-        canvas_config=canvas_config,
-        hubert_hidden_size=hubert_hidden_size,
-        max_visual_tokens=max_visual_tokens,
-        max_text_tokens=max_text_tokens,
+    return build_model(
+        raw_config,
+        config_dir=config_dir,
         freeze_llada_v=train_mode != "full",
-        **loader_kwargs,
     )
-
-    if adapter_config:
-        model.audio_adapter = AudioAdapter.from_llada_config(
-            model.llada_v.config,
-            hubert_hidden_size=hubert_hidden_size,
-            **adapter_config,
-        )
-        model.align_audio_adapter_to_llada()
-    if verifier_class is not None:
-        head_kwargs = dict(verifier_config["kwargs"])
-        if "hidden_size" in inspect.signature(verifier_class).parameters:
-            head_kwargs.setdefault("hidden_size", int(model.llada_v.config.hidden_size))
-        heads = verifier_class(**head_kwargs)
-        embedding_weight = model.llada_v.get_input_embeddings().weight
-        model.verifier_heads = heads.to(
-            device=embedding_weight.device,
-            dtype=embedding_weight.dtype,
-        )
-        verifier_config["kwargs"] = head_kwargs
-
-    # Save resolved paths/defaults and the actual adapter architecture. The
-    # trainer also snapshots LLaDA config, tokenizer IDs/files, and token rows.
-    adapter = model.audio_adapter
-    linear_layers = [
-        layer for layer in adapter.projector if isinstance(layer, torch.nn.Linear)
-    ]
-    model.model_construction_config = {
-        "model_name_or_path": model_name_or_path,
-        "model_base": model_base,
-        "model_name": model_name,
-        "hubert_hidden_size": adapter.hubert_hidden_size,
-        "max_visual_tokens": max_visual_tokens,
-        "max_text_tokens": max_text_tokens,
-        "canvas": asdict(canvas_config),
-        "audio_adapter": {
-            "num_audio_latents": adapter.num_audio_latents,
-            "num_attention_heads": adapter.temporal_resampler.num_heads,
-            "projector_hidden_size": (
-                linear_layers[0].out_features
-                if len(linear_layers) > 1 else adapter.llada_hidden_size
-            ),
-            "num_layers": len(linear_layers),
-            "dropout": adapter.temporal_resampler.dropout,
-            "add_modality_embedding": adapter.audio_embedding is not None,
-            "initializer_range": adapter.initializer_range,
-        },
-        "verifier": verifier_config,
-        "loader_kwargs": dict(loader_kwargs),
-    }
-    return model
 
 
 def _build_dataset_and_loader(
@@ -288,6 +156,9 @@ def _build_dataset_and_loader(
     config_dir: Path,
     model: DiffuMERModel,
     masking_config: MaskingConfig,
+    verification_masking_config: VerificationDraftMaskingConfig,
+    require_verification: bool,
+    enable_repair: bool,
     seed: int,
 ) -> tuple[DiffuMERDataset, DiffuMERDataCollator, DataLoader[Any]]:
     data_config = dict(raw_config)
@@ -329,24 +200,36 @@ def _build_dataset_and_loader(
     if data_root is not None:
         data_root = _resolve_required_path(str(data_root), config_dir)
 
+    split = data_config.pop("split", "train")
+    if enable_repair and split != "train":
+        raise ValueError("Repair training requires data.split='train'.")
+
     dataset = DiffuMERDataset(
         manifest_path,
         data_root=data_root,
-        split=data_config.pop("split", "train"),
+        split=split,
         num_video_frames=data_config.pop("num_video_frames", 8),
         require_audio_features=bool(
             data_config.pop("require_audio_features", True)
         ),
         require_target=True,
+        require_verification=require_verification,
         validate_samples=bool(data_config.pop("validate_samples", True)),
     )
+    if enable_repair and not any(
+        sample.verification is not None and sample.verification.repairs
+        for sample in dataset.samples
+    ):
+        raise ValueError("Repair loss is enabled but the training split has no explicit repairs.")
     collator = DiffuMERDataCollator(
         model.canvas_builder,
         image_processor=model.image_processor,
         masking_config=masking_config,
+        verification_masking_config=verification_masking_config,
+        enable_repair=enable_repair,
         mode="train",
     )
-    if model.verifier_heads is not None:
+    if require_verification:
         _validate_verifier_supervision(dataset, collator)
     generator = torch.Generator()
     generator.manual_seed(seed)
@@ -371,6 +254,14 @@ def _parse_args() -> argparse.Namespace:
     parser.add_argument("--config", required=True, type=Path)
     parser.add_argument("--resume-from-checkpoint", type=Path)
     parser.add_argument(
+        "--init-from-checkpoint",
+        type=Path,
+        help=(
+            "Restore generation weights without optimizer/trainer state, then "
+            "optionally attach the configured verifier for a new training stage."
+        ),
+    )
+    parser.add_argument(
         "--train-mode",
         choices=TRAIN_MODES,
         help="Override training.train_mode from the config.",
@@ -389,9 +280,10 @@ def main() -> None:
     config = _load_config(config_path)
     _reject_unknown(
         config,
-        {"model", "data", "masking", "training"},
+        {"model", "data", "masking", "verification_masking", "training"},
         "top level",
     )
+    masking_config = MaskingConfig(**dict(config.get("masking", {})))
 
     training_values = dict(config.get("training", {}))
     if args.train_mode is not None:
@@ -399,11 +291,15 @@ def main() -> None:
     requested_mode = training_values.get("train_mode", "audio_adapter")
     if requested_mode not in TRAIN_MODES:
         raise ValueError(f"Unsupported train_mode: {requested_mode}")
-    verifier_config = _normalize_verifier_config(
-        dict(config.get("model", {})).get("verifier", {})
-    )
-    if requested_mode == "verifier" and not verifier_config["enabled"]:
-        raise ValueError("train_mode='verifier' requires model.verifier.enabled=true.")
+    model_values = dict(config.get("model", {}))
+    init_checkpoint_value: str | Path | None = args.init_from_checkpoint
+    configured_checkpoint = model_values.pop("checkpoint", None)
+    if init_checkpoint_value is None:
+        init_checkpoint_value = configured_checkpoint
+    elif configured_checkpoint is not None:
+        # The explicit CLI override wins, but still consume the config key.
+        configured_checkpoint = None
+    verifier_config = _normalize_verifier_config(model_values.get("verifier", {}))
     if args.output_dir is not None:
         training_values["output_dir"] = str(args.output_dir.expanduser().resolve())
     elif "output_dir" in training_values:
@@ -412,26 +308,79 @@ def main() -> None:
             config_path.parent,
         )
     trainer_config = TrainerConfig(**training_values)
-    if not verifier_config["enabled"] and any((
+    enable_repair = trainer_config.lambda_repair > 0
+    verifier_weights = (
         trainer_config.lambda_quality,
         trainer_config.lambda_grounding,
         trainer_config.lambda_adequacy,
         trainer_config.lambda_relation,
-    )):
-        raise ValueError("Positive verifier loss weights require model.verifier.enabled=true.")
+        trainer_config.lambda_discrepancy,
+    )
     seed_everything(trainer_config.seed)
 
-    model = _build_model(
-        dict(config.get("model", {})),
-        config_dir=config_path.parent,
-        train_mode=trainer_config.train_mode,
+    if args.resume_from_checkpoint is not None and init_checkpoint_value is not None:
+        raise ValueError(
+            "Use either --resume-from-checkpoint for the same stage or "
+            "--init-from-checkpoint/model.checkpoint for a new stage, not both."
+        )
+
+    stage_resume = (
+        args.resume_from_checkpoint
+        if enable_repair or trainer_config.lambda_diffusion == 0
+        else None
     )
-    masking_config = MaskingConfig(**dict(config.get("masking", {})))
+    initialized_from: Path | None = None
+    if init_checkpoint_value is None and stage_resume is None:
+        model = _build_model(
+            model_values,
+            config_dir=config_path.parent,
+            train_mode=trainer_config.train_mode,
+        )
+    else:
+        allowed_stage_keys = {"verifier", "loader_kwargs"}
+        ignored_build_keys = sorted(set(model_values) - allowed_stage_keys)
+        if ignored_build_keys:
+            raise ValueError(
+                "When a stage checkpoint is loaded, model "
+                "construction comes from that checkpoint; remove these override "
+                f"keys: {ignored_build_keys}."
+            )
+        if stage_resume is not None:
+            checkpoint = stage_resume.expanduser().resolve()
+        else:
+            initialized_from = _resolve_required_path(
+                str(init_checkpoint_value),
+                config_path.parent,
+            )
+            checkpoint = initialized_from
+        model = load_model_for_training_stage(
+            checkpoint,
+            verifier=(
+                verifier_config if stage_resume is None and verifier_config["enabled"]
+                else None
+            ),
+            loader_kwargs=dict(model_values.get("loader_kwargs", {})),
+        )
+
+    if trainer_config.train_mode == "verifier" and model.verifier_heads is None:
+        raise ValueError(
+            "train_mode='verifier' requires a verifier restored from the "
+            "checkpoint or enabled in model.verifier."
+        )
+    if any(verifier_weights) and model.verifier_heads is None:
+        raise ValueError("Positive verifier loss weights require verifier heads.")
+    verification_masking_config = VerificationDraftMaskingConfig(
+        **dict(config.get("verification_masking", {}))
+    )
+    require_verification = any(verifier_weights)
     dataset, collator, train_loader = _build_dataset_and_loader(
         dict(config.get("data", {})),
         config_dir=config_path.parent,
         model=model,
         masking_config=masking_config,
+        verification_masking_config=verification_masking_config,
+        require_verification=require_verification,
+        enable_repair=enable_repair,
         seed=trainer_config.seed,
     )
 
@@ -458,6 +407,10 @@ def main() -> None:
                 "samples": len(dataset),
                 "batches": len(train_loader),
                 "train_mode": trainer_config.train_mode,
+                "masking": asdict(masking_config),
+                "initialized_from_checkpoint": (
+                    str(initialized_from) if initialized_from is not None else None
+                ),
                 "trainable_parameters": trainable,
                 "total_parameters": total,
             },

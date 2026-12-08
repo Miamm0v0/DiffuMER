@@ -1,0 +1,59 @@
+# DiffuMER semantic-revision inference. Relative paths are resolved from this file.
+seed: 42
+
+model:
+  checkpoint: ../outputs/diffumer/checkpoint-final.pt
+  loader_kwargs: {}
+
+data:
+  manifest_path: ../data/processed/mer2025_weak_supervision/val.jsonl
+  split: val
+  num_video_frames: 8
+  require_audio_features: true
+  validate_samples: true
+  batch_size: 1
+  num_workers: 0
+  pin_memory: true
+  persistent_workers: false
+
+policy:
+  num_steps: 32
+  tokens_per_step: null
+  evidence_only_steps: 4
+
+  evidence_thresholds:
+    g: 0.50
+    u: 0.50
+    d: 0.50
+    i: 0.50
+    supported_g_max: 0.20
+    reliable_u_max: 0.20
+
+  reasoning_thresholds:
+    g: 0.50
+    i: 0.50
+    u: 0.50
+
+  emotion_thresholds:
+    c_strong: 0.70
+    c_weak: 0.40
+    u_high: 0.70
+    u_mid: 0.40
+
+  # Atomic span/block revisions are never truncated to fit this budget.
+  revision_token_budget_per_step: 96
+  remask_score_threshold: 0.35
+  remask_budget_per_step: 4
+  remask_cooldown_steps: 2
+  max_remasks_per_position: 2
+
+sampler:
+  temperature: 0.0
+  use_verifier: true
+  verifier_start_step: 4
+  verifier_every_steps: 2
+  extra_forbidden_token_ids: []
+
+output:
+  output_dir: ../outputs/inference
+  save_traces: true

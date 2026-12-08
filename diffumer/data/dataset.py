@@ -62,6 +62,7 @@ class DiffuMERDataset(Dataset[dict[str, Any]]):
         image_processor: ImageProcessor | None = None,
         require_audio_features: bool = True,
         require_target: bool = False,
+        require_verification: bool = False,
         validate_samples: bool = True,
     ) -> None:
         self.manifest_path = Path(manifest_path).expanduser().resolve()
@@ -77,6 +78,7 @@ class DiffuMERDataset(Dataset[dict[str, Any]]):
         self.image_processor = image_processor
         self.require_audio_features = require_audio_features
         self.require_target = require_target
+        self.require_verification = require_verification
         self.samples = self._read_manifest(
             split=split,
             validate_samples=validate_samples,
@@ -106,6 +108,11 @@ class DiffuMERDataset(Dataset[dict[str, Any]]):
                     sample = EMERSample.from_dict(raw_sample)
                     if validate_samples:
                         sample.validate(require_target=self.require_target)
+                    if self.require_verification and sample.verification is None:
+                        raise ValueError(
+                            "A verification draft with independent annotations "
+                            "is required for verifier training."
+                        )
                 except (json.JSONDecodeError, KeyError, TypeError, ValueError) as exc:
                     raise ValueError(
                         f"Invalid sample in {self.manifest_path} at line "
@@ -303,6 +310,16 @@ class DiffuMERDataset(Dataset[dict[str, Any]]):
             if sample.target is not None
             else None
         )
+        verification_draft = (
+            asdict(sample.verification.draft)
+            if sample.verification is not None
+            else None
+        )
+        verification_annotations = (
+            asdict(sample.verification.annotations)
+            if sample.verification is not None
+            else None
+        )
 
         return {
             "sample_id": sample.sample_id,
@@ -317,5 +334,15 @@ class DiffuMERDataset(Dataset[dict[str, Any]]):
             "language": inputs.language,
             "target": target,
             "target_supervision_mask": target_supervision_mask,
+            # These labels are tied to verification_draft. They are deliberately
+            # kept separate from the clean generation target and are never
+            # synthesized by comparing draft tokens with gold tokens.
+            "verification_draft": verification_draft,
+            "verification_annotations": verification_annotations,
+            "verification_repairs": (
+                [asdict(repair) for repair in sample.verification.repairs]
+                if sample.verification is not None
+                else []
+            ),
             "metadata": sample.metadata,
         }

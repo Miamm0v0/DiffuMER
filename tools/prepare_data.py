@@ -7,9 +7,9 @@ from three official files:
 * ``track3_train_mercaptionplus.csv``: multimodal emotion description;
 * ``subtitle_chieng.csv``: Chinese and English transcripts.
 
-MER-Caption+ does not provide separate E_v/E_a/E_t labels.  The official
-description is therefore stored as R (``target.reasoning``), the open-set labels
-as Y (``target.emotion``), and the three evidence blocks remain unsupervised.
+By default, the official description is stored as R (``target.reasoning``).
+An optional JSONL produced by ``split_evidence_reasoning.py`` can instead add
+heuristic E_v/E_a/E_t/R supervision while retaining parse quality metadata.
 """
 
 from __future__ import annotations
@@ -44,6 +44,13 @@ TranscriptPreference = Literal[
     "prefer-chinese",
 ]
 MissingMediaPolicy = Literal["keep", "drop", "error"]
+CONFIDENCE_LEVELS = {"low": 0, "medium": 1, "high": 2}
+WEAK_TARGET_FIELDS = (
+    "visual_evidence",
+    "audio_evidence",
+    "text_evidence",
+    "reasoning",
+)
 
 
 def _increase_csv_field_limit() -> None:
@@ -105,6 +112,78 @@ def read_csv_index(
             }
             order.append(sample_id)
     return order, rows_by_id
+
+
+def read_evidence_index(path: Path) -> dict[str, dict[str, Any]]:
+    """Read split weak labels keyed by their MER2025 sample name."""
+    if not path.is_file():
+        raise FileNotFoundError(f"Evidence JSONL does not exist: {path}")
+
+    rows_by_id: dict[str, dict[str, Any]] = {}
+    with path.open("r", encoding="utf-8") as handle:
+        for line_number, line in enumerate(handle, start=1):
+            line = line.strip()
+            if not line:
+                continue
+            try:
+                row = json.loads(line)
+            except json.JSONDecodeError as exc:
+                raise ValueError(
+                    f"Invalid JSON in {path} at line {line_number}: {exc}"
+                ) from exc
+            if not isinstance(row, dict):
+                raise ValueError(
+                    f"Line {line_number} of {path} must be a JSON object."
+                )
+            sample_id = row.get("name")
+            if not isinstance(sample_id, str) or not sample_id.strip():
+                raise ValueError(
+                    f"Missing sample name in {path} at line {line_number}."
+                )
+            sample_id = sample_id.strip()
+            if sample_id in rows_by_id:
+                raise ValueError(f"Duplicate sample name {sample_id!r} in {path}.")
+            rows_by_id[sample_id] = row
+
+    if not rows_by_id:
+        raise ValueError(f"Evidence JSONL contains no records: {path}")
+    return rows_by_id
+
+
+def optional_weak_text(record: Mapping[str, Any], field_name: str) -> str | None:
+    value = record.get(field_name)
+    if value is None:
+        return None
+    if not isinstance(value, str):
+        raise TypeError(f"{field_name} must be a string or null.")
+    value = value.strip()
+    return value or None
+
+
+def weak_label_filter_reasons(
+    record: Mapping[str, Any],
+    *,
+    require_complete_evidence: bool,
+    min_confidence: str | None,
+    exclude_needs_review: bool,
+) -> list[str]:
+    reasons: list[str] = []
+    if require_complete_evidence:
+        for field_name in WEAK_TARGET_FIELDS:
+            if optional_weak_text(record, field_name) is None:
+                reasons.append(f"missing_{field_name}")
+
+    parse = record.get("parse")
+    parse = parse if isinstance(parse, Mapping) else {}
+    if min_confidence is not None:
+        confidence = parse.get("confidence")
+        if confidence not in CONFIDENCE_LEVELS:
+            reasons.append("missing_parse_confidence")
+        elif CONFIDENCE_LEVELS[str(confidence)] < CONFIDENCE_LEVELS[min_confidence]:
+            reasons.append(f"confidence_below_{min_confidence}")
+    if exclude_needs_review and parse.get("needs_review") is not False:
+        reasons.append("needs_review")
+    return reasons
 
 
 def parse_openset_labels(raw_value: str) -> list[str]:
@@ -242,16 +321,18 @@ def write_json_atomic(data: Mapping[str, Any], path: Path) -> None:
 
 def _check_annotation_ids(
     label_ids: set[str],
-    reasoning_ids: set[str],
+    target_ids: set[str],
     transcript_ids: set[str],
+    *,
+    target_name: str = "reasoning",
 ) -> None:
-    without_reasoning = label_ids - reasoning_ids
-    without_label = reasoning_ids - label_ids
+    without_target = label_ids - target_ids
+    without_label = target_ids - label_ids
     without_transcript = label_ids - transcript_ids
-    if without_reasoning or without_label or without_transcript:
+    if without_target or without_label or without_transcript:
         examples = {
-            "labels_without_reasoning": sorted(without_reasoning)[:5],
-            "reasoning_without_labels": sorted(without_label)[:5],
+            f"labels_without_{target_name}": sorted(without_target)[:5],
+            f"{target_name}_without_labels": sorted(without_label)[:5],
             "labels_without_transcript": sorted(without_transcript)[:5],
         }
         raise ValueError(
@@ -264,6 +345,15 @@ def prepare_mer2025_mercaptionplus(args: argparse.Namespace) -> dict[str, Any]:
     source_root = args.source_root.expanduser().resolve()
     output_dir = args.output_dir.expanduser().resolve()
 
+    if args.evidence_jsonl is None and (
+        args.require_complete_evidence
+        or args.min_confidence is not None
+        or args.exclude_needs_review
+    ):
+        raise ValueError(
+            "Evidence filtering options require --evidence-jsonl."
+        )
+
     label_path = source_root / "track2_train_mercaptionplus.csv"
     reasoning_path = source_root / "track3_train_mercaptionplus.csv"
     transcript_path = source_root / "subtitle_chieng.csv"
@@ -272,27 +362,44 @@ def prepare_mer2025_mercaptionplus(args: argparse.Namespace) -> dict[str, Any]:
         label_path,
         value_columns=("openset",),
     )
-    _, reasoning_rows = read_csv_index(
-        reasoning_path,
-        value_columns=("reason",),
-    )
     _, transcript_rows = read_csv_index(
         transcript_path,
         value_columns=("chinese", "english"),
     )
+    evidence_path = (
+        args.evidence_jsonl.expanduser().resolve()
+        if args.evidence_jsonl is not None
+        else None
+    )
+    evidence_rows: dict[str, dict[str, Any]] | None = None
+    if evidence_path is not None:
+        evidence_rows = read_evidence_index(evidence_path)
+        target_ids = set(evidence_rows)
+        target_name = "evidence"
+    else:
+        _, reasoning_rows = read_csv_index(
+            reasoning_path,
+            value_columns=("reason",),
+        )
+        target_ids = set(reasoning_rows)
+        target_name = "reasoning"
     _check_annotation_ids(
         set(label_rows),
-        set(reasoning_rows),
+        target_ids,
         set(transcript_rows),
+        target_name=target_name,
     )
 
     manifests = {
         "train": output_dir / "train.jsonl",
         "val": output_dir / "val.jsonl",
+        "review": output_dir / "review.jsonl",
     }
     output_paths = [manifests["train"], output_dir / "dataset_info.json"]
     if args.validation_ratio > 0:
         output_paths.append(manifests["val"])
+    if evidence_rows is not None:
+        output_paths.append(manifests["review"])
     existing_outputs = [path for path in output_paths if path.exists()]
     if existing_outputs and not args.overwrite and not args.dry_run:
         raise FileExistsError(
@@ -305,17 +412,44 @@ def prepare_mer2025_mercaptionplus(args: argparse.Namespace) -> dict[str, Any]:
     openface_root = source_root / "openface_face"
     manifest_directory = output_dir
 
-    samples_by_split: dict[str, list[EMERSample]] = {"train": [], "val": []}
+    samples_by_split: dict[str, list[EMERSample]] = {
+        "train": [],
+        "val": [],
+        "review": [],
+    }
     missing_audio: list[str] = []
     missing_video: list[str] = []
     missing_openface: list[str] = []
     transcript_source_counts = {"english": 0, "chinese": 0, "none": 0}
+    review_reason_counts: dict[str, int] = {}
 
     for sample_id in sample_order:
         labels = parse_openset_labels(label_rows[sample_id]["openset"])
-        reasoning = reasoning_rows[sample_id]["reason"].strip()
-        if not reasoning:
-            raise ValueError(f"Sample {sample_id} has an empty reasoning target.")
+        weak_record = evidence_rows[sample_id] if evidence_rows is not None else None
+        if weak_record is None:
+            visual_evidence = None
+            audio_evidence = None
+            text_evidence = None
+            reasoning = reasoning_rows[sample_id]["reason"].strip()
+            if not reasoning:
+                raise ValueError(f"Sample {sample_id} has an empty reasoning target.")
+            review_reasons: list[str] = []
+            weak_parse: Mapping[str, Any] = {}
+        else:
+            visual_evidence = optional_weak_text(weak_record, "visual_evidence")
+            audio_evidence = optional_weak_text(weak_record, "audio_evidence")
+            text_evidence = optional_weak_text(weak_record, "text_evidence")
+            reasoning = optional_weak_text(weak_record, "reasoning")
+            review_reasons = weak_label_filter_reasons(
+                weak_record,
+                require_complete_evidence=args.require_complete_evidence,
+                min_confidence=args.min_confidence,
+                exclude_needs_review=args.exclude_needs_review,
+            )
+            raw_parse = weak_record.get("parse")
+            weak_parse = raw_parse if isinstance(raw_parse, Mapping) else {}
+            for reason in set(review_reasons):
+                review_reason_counts[reason] = review_reason_counts.get(reason, 0) + 1
 
         transcript, language, transcript_source = choose_transcript(
             transcript_rows[sample_id],
@@ -349,7 +483,8 @@ def prepare_mer2025_mercaptionplus(args: argparse.Namespace) -> dict[str, Any]:
                 policy=args.missing_media,
             )
 
-        is_validation = stable_validation_assignment(
+        eligible_for_training = not review_reasons
+        is_validation = eligible_for_training and stable_validation_assignment(
             sample_id,
             validation_ratio=args.validation_ratio,
             split_seed=args.split_seed,
@@ -376,9 +511,9 @@ def prepare_mer2025_mercaptionplus(args: argparse.Namespace) -> dict[str, Any]:
                 language=language,
             ),
             target=EMERTarget(
-                visual_evidence=None,
-                audio_evidence=None,
-                text_evidence=None,
+                visual_evidence=visual_evidence,
+                audio_evidence=audio_evidence,
+                text_evidence=text_evidence,
                 reasoning=reasoning,
                 emotion=", ".join(labels),
             ),
@@ -396,12 +531,25 @@ def prepare_mer2025_mercaptionplus(args: argparse.Namespace) -> dict[str, Any]:
                     expected_openface_path,
                     manifest_directory,
                 ),
-                "split_method": "stable_sha256",
-                "split_seed": args.split_seed,
+                "weak_supervision": weak_record is not None,
+                "weak_label_method": weak_parse.get("method"),
+                "weak_label_confidence": weak_parse.get("confidence"),
+                "weak_label_confidence_score": weak_parse.get("confidence_score"),
+                "weak_label_needs_review": weak_parse.get("needs_review"),
+                "weak_label_issues": list(weak_parse.get("issues") or ()),
+                "weak_label_supervision_mask": (
+                    weak_record.get("supervision_mask")
+                    if weak_record is not None
+                    else None
+                ),
+                "strict_training_sample": eligible_for_training,
+                "review_reasons": sorted(set(review_reasons)),
+                "split_method": "stable_sha256" if eligible_for_training else None,
+                "split_seed": args.split_seed if eligible_for_training else None,
             },
         )
         sample.validate(require_target=True)
-        samples_by_split[split].append(sample)
+        samples_by_split[split if eligible_for_training else "review"].append(sample)
 
     if args.missing_media == "error" and (missing_audio or missing_video):
         raise FileNotFoundError(
@@ -416,7 +564,8 @@ def prepare_mer2025_mercaptionplus(args: argparse.Namespace) -> dict[str, Any]:
         "source_root": str(source_root),
         "annotation_files": {
             "emotion": label_path.name,
-            "reasoning": reasoning_path.name,
+            "reasoning": reasoning_path.name if evidence_path is None else None,
+            "evidence": str(evidence_path) if evidence_path is not None else None,
             "transcript": transcript_path.name,
         },
         "num_samples": len(sample_order),
@@ -426,6 +575,12 @@ def prepare_mer2025_mercaptionplus(args: argparse.Namespace) -> dict[str, Any]:
         },
         "validation_ratio": args.validation_ratio,
         "split_seed": args.split_seed,
+        "weak_label_filter": {
+            "require_complete_evidence": args.require_complete_evidence,
+            "min_confidence": args.min_confidence,
+            "exclude_needs_review": args.exclude_needs_review,
+        },
+        "review_reason_counts": dict(sorted(review_reason_counts.items())),
         "transcript_preference": args.transcript_language,
         "transcript_source_counts": transcript_source_counts,
         "visual_source": args.visual_source,
@@ -436,9 +591,9 @@ def prepare_mer2025_mercaptionplus(args: argparse.Namespace) -> dict[str, Any]:
             "openface": len(missing_openface),
         },
         "target_supervision": {
-            "visual_evidence": False,
-            "audio_evidence": False,
-            "text_evidence": False,
+            "visual_evidence": evidence_rows is not None,
+            "audio_evidence": evidence_rows is not None,
+            "text_evidence": evidence_rows is not None,
             "reasoning": True,
             "emotion": True,
         },
@@ -448,14 +603,17 @@ def prepare_mer2025_mercaptionplus(args: argparse.Namespace) -> dict[str, Any]:
         write_jsonl_atomic(samples_by_split["train"], manifests["train"])
         if samples_by_split["val"]:
             write_jsonl_atomic(samples_by_split["val"], manifests["val"])
+        if evidence_rows is not None:
+            write_jsonl_atomic(samples_by_split["review"], manifests["review"])
         write_json_atomic(summary, output_dir / "dataset_info.json")
 
     LOGGER.info(
-        "Prepared %s: train=%d, val=%d, missing audio=%d, "
+        "Prepared %s: train=%d, val=%d, review=%d, missing audio=%d, "
         "missing video=%d, missing OpenFace=%d%s",
         DATASET_NAME,
         len(samples_by_split["train"]),
         len(samples_by_split["val"]),
+        len(samples_by_split["review"]),
         len(missing_audio),
         len(missing_video),
         len(missing_openface),
@@ -518,6 +676,28 @@ def build_argument_parser() -> argparse.ArgumentParser:
             "keep writes expected paths, drop omits unavailable modalities, and "
             "error requires all selected media to exist."
         ),
+    )
+    parser.add_argument(
+        "--evidence-jsonl",
+        type=Path,
+        default=None,
+        help="JSONL produced by tools/split_evidence_reasoning.py.",
+    )
+    parser.add_argument(
+        "--require-complete-evidence",
+        action="store_true",
+        help="Send samples missing any E_v/E_a/E_t/R weak target to review.jsonl.",
+    )
+    parser.add_argument(
+        "--min-confidence",
+        choices=("low", "medium", "high"),
+        default=None,
+        help="Minimum weak-label parse confidence for train/validation.",
+    )
+    parser.add_argument(
+        "--exclude-needs-review",
+        action="store_true",
+        help="Send weak-label parses marked needs_review to review.jsonl.",
     )
     parser.add_argument("--validation-ratio", type=float, default=0.05)
     parser.add_argument("--split-seed", type=int, default=2025)

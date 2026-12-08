@@ -26,7 +26,17 @@ from diffumer.data.collator import DiffuMERDataCollator
 from diffumer.data.dataset import DiffuMERDataset
 from diffumer.inference.policy import InferencePolicy, InferencePolicyConfig
 from diffumer.inference.sampler import SamplerConfig, generate
+from diffumer.model.canvas import CanvasBatch, CanvasBuilder
 from diffumer.model.loading import load_model_for_inference
+
+
+SEMANTIC_REVISION_TASKS = (
+    "quality",
+    "grounding",
+    "adequacy",
+    "relation",
+    "discrepancy",
+)
 
 
 def _load_config(path: Path) -> dict[str, Any]:
@@ -200,27 +210,72 @@ def _selected_canvas_indices(
     return [int(index) for index in rows[:, 1].tolist()]
 
 
-def _trace_record(
-    *,
-    result: Any,
+def _require_trained_verifier_outputs(model: Any) -> None:
+    """Reject semantic revision when any score branch is untrained.
+
+    The aggregate legacy flag cannot establish which semantic objectives were
+    supervised, so new semantic revision checkpoints must include per-task
+    training status.
+    """
+    if model.verifier_heads is None:
+        raise RuntimeError(
+            "sampler.use_verifier=true, but the checkpoint has no verifier head."
+        )
+    status = getattr(model, "verifier_training_status", None)
+    if not isinstance(status, Mapping):
+        raise RuntimeError(
+            "Semantic revision requires per-output verifier training metadata; "
+            "this checkpoint only has legacy or missing verifier status."
+        )
+    missing = [
+        task
+        for task in SEMANTIC_REVISION_TASKS
+        if not bool(status.get(task, False))
+    ]
+    if missing:
+        raise RuntimeError(
+            "Semantic revision requires trained verifier outputs; untrained or "
+            f"missing tasks: {missing}."
+        )
+    if not bool(getattr(model, "verifier_is_trained", False)):
+        raise RuntimeError(
+            "Verifier task status is inconsistent with verifier_is_trained=false."
+        )
+
+
+def _trace_canvas_snapshot(
+    canvas: CanvasBatch,
+    canvas_builder: CanvasBuilder,
     sample_index: int,
-    sample_id: str,
-    dataset_name: str,
-    canvas_builder: Any,
 ) -> dict[str, Any]:
-    batch_size = result.canvas.input_ids.shape[0]
-    steps: list[dict[str, Any]] = []
-    for trace in result.traces:
-        visible_spans = [
+    token_ids = canvas.input_ids[sample_index]
+    return {
+        "canvas_token_ids": token_ids.tolist(),
+        "canvas_attention_mask": canvas.attention_mask[sample_index].tolist(),
+        "visible_spans": [
             {
                 "block_name": span.block_name,
                 "token_indices": span.token_indices,
                 "token_ids": span.token_ids,
                 "text": span.text,
             }
-            for span in canvas_builder.extract_visible_spans(trace.canvas)
-            if span.batch_index == sample_index
-        ]
+            for span in canvas_builder.extract_visible_spans(token_ids)
+        ],
+    }
+
+
+def _trace_record(
+    *,
+    result: Any,
+    sample_index: int,
+    sample_id: str,
+    dataset_name: str,
+    canvas_builder: CanvasBuilder,
+    initial_canvas: CanvasBatch,
+) -> dict[str, Any]:
+    batch_size = result.canvas.input_ids.shape[0]
+    steps: list[dict[str, Any]] = []
+    for trace in result.traces:
         steps.append({
             "step": trace.step,
             "unmasked_token_indices": _selected_canvas_indices(
@@ -243,13 +298,40 @@ def _trace_record(
                 sample_index=sample_index,
                 batch_size=batch_size,
             ),
-            "canvas_token_ids": trace.canvas.input_ids[sample_index].tolist(),
-            "visible_spans": visible_spans,
+            "revisions": [
+                {
+                    "block_name": revision.block_name,
+                    "token_indices": list(revision.token_indices),
+                    "trigger_reasons": list(revision.trigger_reasons),
+                    "metrics": {
+                        "u": revision.metrics.u,
+                        "g": revision.metrics.g,
+                        "i": revision.metrics.i,
+                        "d": revision.metrics.d,
+                        "c": revision.metrics.c,
+                    },
+                    "revision_scope": revision.revision_scope,
+                }
+                for revision in trace.revisions
+                if revision.batch_index == sample_index
+            ],
+            **_trace_canvas_snapshot(trace.canvas, canvas_builder, sample_index),
         })
+    layout = canvas_builder.layout
+    token_ids = canvas_builder.token_ids
     return {
         "sample_id": sample_id,
         "dataset": dataset_name,
         "stop_reason": result.stop_reason,
+        "canvas_layout": {
+            "sequence_length": layout.sequence_length,
+            "token_ids": {"mask": token_ids.mask, "pad": token_ids.pad, "eos": token_ids.eos},
+            "blocks": {
+                name: {"start": content.start, "stop": content.stop}
+                for name, content in layout.block_slices.items()
+            },
+        },
+        "initial_canvas": _trace_canvas_snapshot(initial_canvas, canvas_builder, sample_index),
         "steps": steps,
     }
 
@@ -273,7 +355,7 @@ def _parse_args() -> argparse.Namespace:
         "--save-traces",
         action=argparse.BooleanOptionalAction,
         default=None,
-        help="Override output.save_traces.",
+        help="Save per-step canvases for tools/view_canvas_trace.py.",
     )
     return parser.parse_args()
 
@@ -341,15 +423,7 @@ def main() -> None:
         loader_kwargs=loader_kwargs,
     )
     if sampler_config.use_verifier:
-        if model.verifier_heads is None:
-            raise RuntimeError(
-                "sampler.use_verifier=true, but the checkpoint has no verifier head."
-            )
-        if not bool(getattr(model, "verifier_is_trained", False)):
-            raise RuntimeError(
-                "sampler.use_verifier=true, but the checkpoint does not mark "
-                "its verifier weights as trained."
-            )
+        _require_trained_verifier_outputs(model)
 
     dataset, loader = _build_dataset_and_loader(
         _mapping(config.get("data"), "data"),
@@ -387,6 +461,7 @@ def main() -> None:
                     prediction_record = {
                         "sample_id": batch["sample_ids"][sample_index],
                         "dataset": batch["datasets"][sample_index],
+                        "split": batch["splits"][sample_index],
                         "prediction": result.decoded[sample_index],
                         "reference": batch["references"][sample_index],
                         "metadata": batch["metadata"][sample_index],
@@ -403,6 +478,7 @@ def main() -> None:
                                 sample_id=batch["sample_ids"][sample_index],
                                 dataset_name=batch["datasets"][sample_index],
                                 canvas_builder=model.canvas_builder,
+                                initial_canvas=batch["canvas"],
                             ),
                         )
                     processed += 1
