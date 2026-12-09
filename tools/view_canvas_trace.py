@@ -72,7 +72,9 @@ def print_canvas(
 def print_trace(record: dict) -> None:
     layout = record.get("canvas_layout")
     if layout is None:
-        raise ValueError("trace has no canvas_layout. Regenerate it with the updated scripts2/infer.py")
+        raise ValueError(
+            "trace has no canvas_layout. Regenerate it with vibe_hard/scripts2/infer.py"
+        )
 
     sequence_length = layout["sequence_length"]
     token_ids = layout["token_ids"]

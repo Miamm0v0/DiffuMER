@@ -26,6 +26,10 @@ PROJECT_ROOT = Path(__file__).resolve().parents[1]
 if str(PROJECT_ROOT) not in sys.path:
     sys.path.insert(0, str(PROJECT_ROOT))
 
+VIBE_HARD_ROOT = PROJECT_ROOT / "vibe_hard"
+if str(VIBE_HARD_ROOT) not in sys.path:
+    sys.path.insert(0, str(VIBE_HARD_ROOT))
+
 from diffumer.data.schema import EMERSample, EMERTarget, MultimodalInput  # noqa: E402
 from tools.prepare_data import (  # noqa: E402
     choose_transcript,

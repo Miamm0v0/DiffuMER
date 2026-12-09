@@ -2,11 +2,11 @@
 seed: 42
 
 model:
-  checkpoint: ../outputs/diffumer/checkpoint-final.pt
+  checkpoint: ../../outputs/diffumer/checkpoint-final.pt
   loader_kwargs: {}
 
 data:
-  manifest_path: ../data/processed/mer2025_weak_supervision/val.jsonl
+  manifest_path: ../../data/processed/mer2025_weak_supervision/val.jsonl
   split: val
   num_video_frames: 8
   require_audio_features: true
@@ -55,5 +55,5 @@ sampler:
   extra_forbidden_token_ids: []
 
 output:
-  output_dir: ../outputs/inference
+  output_dir: ../../outputs/inference
   save_traces: true

@@ -14,11 +14,11 @@ import torch
 from torch.utils.data import DataLoader
 
 
-PROJECT_ROOT = Path(__file__).resolve().parents[1]
-if str(PROJECT_ROOT) not in sys.path:
-    sys.path.insert(0, str(PROJECT_ROOT))
+VIBE_HARD_ROOT = Path(__file__).resolve().parents[1]
+if str(VIBE_HARD_ROOT) not in sys.path:
+    sys.path.insert(0, str(VIBE_HARD_ROOT))
 
-LLADA_SOURCE = PROJECT_ROOT / "third_party" / "LLaDA-V" / "train"
+LLADA_SOURCE = VIBE_HARD_ROOT.parent / "third_party" / "LLaDA-V" / "train"
 if LLADA_SOURCE.is_dir() and str(LLADA_SOURCE) not in sys.path:
     sys.path.insert(0, str(LLADA_SOURCE))
 

@@ -9,13 +9,13 @@
     }
   },
   "data": {
-    "manifest_path": "../data/processed/mer2025_weak_supervision/stage3_train.jsonl",
+    "manifest_path": "../../data/processed/mer2025_weak_supervision/stage3_train.jsonl",
     "split": "train",
     "require_audio_features": true,
     "batch_size": 1
   },
   "training": {
-    "output_dir": "../outputs/diffumer_stage3",
+    "output_dir": "../../outputs/diffumer_stage3",
     "train_mode": "freeze_llada",
     "precision": "bf16",
     "lambda_diffusion": 0.0,
