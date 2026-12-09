@@ -1,0 +1,57 @@
+phase: warmup
+output_dir: ../../outputs/mood_heist/warmup
+
+model:
+  model_name_or_path: GSAI-ML/LLaDA-V
+  device: cuda
+  dtype: bfloat16
+  lora_rank: 16
+  lora_alpha: 32
+  lora_dropout: 0.0
+  enable_audio: true
+  train_visual_projector: true
+  num_video_frames: 8
+  max_text_tokens: 512
+  audio:
+    hubert_hidden_size: 768
+    num_audio_latents: 32
+    num_attention_heads: 8
+
+canvas:
+  max_field_tokens: 96
+  field_token_limits:
+    description: 256
+    cause: 192
+    motivation: 128
+    prerequisite: 128
+    possible_next_event: 128
+    visual_cues: 160
+    audio_cues: 128
+    appraisal: 384
+
+training:
+  batch_size: 1
+  gradient_accumulation: 4
+  max_steps: null
+  learning_rate: 0.0001
+  seed: 42
+  precision: bf16
+  checkpoint_every: 100
+  validate_every: 100
+
+masking:
+  token: 1.0
+  field: 0.0
+  all_fields: 0.0
+
+sources:
+  - dataset: mer_caption_plus
+    weight: 1.00
+    structured: false
+    train_manifest: ../../data/mood_heist/manifests/mer_caption_plus/train.jsonl
+    validation_manifest: ../../data/mood_heist/manifests/mer_caption_plus/validation.jsonl
+  - dataset: deemo
+    weight: 1.00
+    structured: false
+    train_manifest: ../../data/mood_heist/manifests/deemo/train.jsonl
+    validation_manifest: ../../data/mood_heist/manifests/deemo/validation.jsonl

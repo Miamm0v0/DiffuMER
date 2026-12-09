@@ -27,7 +27,7 @@ from pathlib import Path
 from typing import Any, Literal
 
 
-PROJECT_ROOT = Path(__file__).resolve().parents[1]
+PROJECT_ROOT = Path(__file__).resolve().parents[2]
 if str(PROJECT_ROOT) not in sys.path:
     sys.path.insert(0, str(PROJECT_ROOT))
 
@@ -36,6 +36,10 @@ if str(VIBE_HARD_ROOT) not in sys.path:
     sys.path.insert(0, str(VIBE_HARD_ROOT))
 
 from diffumer.data.schema import EMERSample, EMERTarget, MultimodalInput  # noqa: E402
+from vibe_hard.tools.evaluation_holdout import (  # noqa: E402
+    add_evaluation_holdout_argument,
+    evaluation_overlap,
+)
 
 
 LOGGER = logging.getLogger("diffumer.prepare_data")
@@ -394,13 +398,21 @@ def prepare_mer2025_mercaptionplus(args: argparse.Namespace) -> dict[str, Any]:
         target_name=target_name,
     )
 
+    evaluation_exclusion = None
+    if evaluation_files := getattr(args, "exclude_eval_ids", []):
+        excluded, evaluation_exclusion = evaluation_overlap(sample_order, evaluation_files)
+        sample_order = [sample_id for sample_id in sample_order if sample_id not in excluded]
+        if not sample_order:
+            raise ValueError("Evaluation holdout excludes all MER-Caption+ samples.")
+        LOGGER.info("Excluded %d evaluation videos before the train/val split.", len(excluded))
+
     manifests = {
         "train": output_dir / "train.jsonl",
         "val": output_dir / "val.jsonl",
         "review": output_dir / "review.jsonl",
     }
     output_paths = [manifests["train"], output_dir / "dataset_info.json"]
-    if args.validation_ratio > 0:
+    if args.validation_ratio > 0 or evaluation_exclusion is not None:
         output_paths.append(manifests["val"])
     if evidence_rows is not None:
         output_paths.append(manifests["review"])
@@ -602,10 +614,12 @@ def prepare_mer2025_mercaptionplus(args: argparse.Namespace) -> dict[str, Any]:
             "emotion": True,
         },
     }
+    if evaluation_exclusion is not None:
+        summary["evaluation_exclusion"] = evaluation_exclusion
 
     if not args.dry_run:
         write_jsonl_atomic(samples_by_split["train"], manifests["train"])
-        if samples_by_split["val"]:
+        if samples_by_split["val"] or evaluation_exclusion is not None:
             write_jsonl_atomic(samples_by_split["val"], manifests["val"])
         if evidence_rows is not None:
             write_jsonl_atomic(samples_by_split["review"], manifests["review"])
@@ -685,7 +699,7 @@ def build_argument_parser() -> argparse.ArgumentParser:
         "--evidence-jsonl",
         type=Path,
         default=None,
-        help="JSONL produced by tools/split_evidence_reasoning.py.",
+        help="JSONL produced by vibe_hard/tools/split_evidence_reasoning.py.",
     )
     parser.add_argument(
         "--require-complete-evidence",
@@ -705,6 +719,7 @@ def build_argument_parser() -> argparse.ArgumentParser:
     )
     parser.add_argument("--validation-ratio", type=float, default=0.05)
     parser.add_argument("--split-seed", type=int, default=2025)
+    add_evaluation_holdout_argument(parser)
     parser.add_argument("--overwrite", action="store_true")
     parser.add_argument("--dry-run", action="store_true")
     parser.add_argument(

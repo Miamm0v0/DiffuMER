@@ -1,0 +1,10 @@
+# Dataset releases and instructions come from county/TRACE-Bench.
+# These are Mood Heist decoding settings, independent of the benchmark scorer.
+inference:
+  steps: 32
+  batch_size: 1
+  trace_text_tokens: 2048    # Reject longer prompts before decoding.
+field_token_limits:
+  # Raw TRACE prompts without a field mapping use one fallback JSON slot.
+  # Structured query manifests inherit their individual slots from training.
+  answer_json: 512

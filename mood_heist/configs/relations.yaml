@@ -1,0 +1,72 @@
+phase: relations
+output_dir: ../../outputs/mood_heist/relations
+
+model:
+  model_name_or_path: GSAI-ML/LLaDA-V
+  device: cuda
+  dtype: bfloat16
+  lora_rank: 16
+  lora_alpha: 32
+  lora_dropout: 0.0
+  enable_audio: true
+  train_visual_projector: true
+  num_video_frames: 8
+  max_text_tokens: 512
+  audio:
+    hubert_hidden_size: 768
+    num_audio_latents: 32
+    num_attention_heads: 8
+
+canvas:
+  max_field_tokens: 96
+  field_token_limits:
+    description: 256
+    cause: 192
+    motivation: 128
+    prerequisite: 128
+    possible_next_event: 128
+    visual_cues: 160
+    audio_cues: 128
+    appraisal: 384
+
+training:
+  batch_size: 1
+  gradient_accumulation: 4
+  max_steps: 1000
+  learning_rate: 0.0001
+  seed: 42
+  precision: bf16
+  checkpoint_every: 100
+  validate_every: 100
+
+masking:
+  token: 0.5
+  field: 0.3
+  all_fields: 0.2
+
+sources:
+  - dataset: ecgf
+    weight: 0.30
+    structured: true
+    train_manifest: ../../data/mood_heist/manifests/ecgf/train.jsonl
+    validation_manifest: ../../data/mood_heist/manifests/ecgf/validation.jsonl
+  - dataset: mult2emo
+    weight: 0.30
+    structured: true
+    train_manifest: ../../data/mood_heist/manifests/mult2emo/train.jsonl
+    validation_manifest: ../../data/mood_heist/manifests/mult2emo/validation.jsonl
+  - dataset: cicero
+    weight: 0.20
+    structured: true
+    train_manifest: ../../data/mood_heist/manifests/cicero/train.jsonl
+    validation_manifest: ../../data/mood_heist/manifests/cicero/validation.jsonl
+  - dataset: mer_caption_plus
+    weight: 0.10
+    structured: false
+    train_manifest: ../../data/mood_heist/manifests/mer_caption_plus/train.jsonl
+    validation_manifest: ../../data/mood_heist/manifests/mer_caption_plus/validation.jsonl
+  - dataset: deemo
+    weight: 0.10
+    structured: false
+    train_manifest: ../../data/mood_heist/manifests/deemo/train.jsonl
+    validation_manifest: ../../data/mood_heist/manifests/deemo/validation.jsonl

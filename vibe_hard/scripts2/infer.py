@@ -355,7 +355,7 @@ def _parse_args() -> argparse.Namespace:
         "--save-traces",
         action=argparse.BooleanOptionalAction,
         default=None,
-        help="Save per-step canvases for tools/view_canvas_trace.py.",
+        help="Save per-step canvases for vibe_hard/tools/view_canvas_trace.py.",
     )
     return parser.parse_args()
 

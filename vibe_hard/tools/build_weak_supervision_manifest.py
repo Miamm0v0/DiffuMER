@@ -7,7 +7,7 @@ preserved in ``review.jsonl`` rather than silently discarded.
 
 Example:
 
-    python tools/build_weak_supervision_manifest.py \
+    python vibe_hard/tools/build_weak_supervision_manifest.py \
         --evidence-jsonl /data/liyanhong/DiffuMER/data/mer2025-dataset/track3_train_mercaptionplus.split.jsonl
 """
 
@@ -22,7 +22,7 @@ from pathlib import Path
 from typing import Any, Iterable
 
 
-PROJECT_ROOT = Path(__file__).resolve().parents[1]
+PROJECT_ROOT = Path(__file__).resolve().parents[2]
 if str(PROJECT_ROOT) not in sys.path:
     sys.path.insert(0, str(PROJECT_ROOT))
 
@@ -31,7 +31,11 @@ if str(VIBE_HARD_ROOT) not in sys.path:
     sys.path.insert(0, str(VIBE_HARD_ROOT))
 
 from diffumer.data.schema import EMERSample, EMERTarget, MultimodalInput  # noqa: E402
-from tools.prepare_data import (  # noqa: E402
+from vibe_hard.tools.evaluation_holdout import (  # noqa: E402
+    add_evaluation_holdout_argument,
+    evaluation_overlap,
+)
+from vibe_hard.tools.prepare_data import (  # noqa: E402
     choose_transcript,
     parse_openset_labels,
     path_for_manifest,
@@ -203,6 +207,15 @@ def build_manifests(args: argparse.Namespace) -> dict[str, Any]:
             f"missing subtitle={missing_subtitle[:5]}."
         )
 
+    excluded_ids: set[str] = set()
+    evaluation_exclusion = None
+    if evaluation_files := getattr(args, "exclude_eval_ids", []):
+        excluded_ids, evaluation_exclusion = evaluation_overlap(
+            evidence_names, evaluation_files,
+        )
+        if len(excluded_ids) == len(evidence_names):
+            raise ValueError("Evaluation holdout excludes all weak-supervision candidates.")
+
     samples: dict[str, list[EMERSample]] = {
         "train": [],
         "val": [],
@@ -214,6 +227,8 @@ def build_manifests(args: argparse.Namespace) -> dict[str, Any]:
 
     for record in evidence_records:
         sample_id = record["name"]
+        if sample_id in excluded_ids:
+            continue
         filter_reasons = list(strict_filter_reasons(record))
         labels = parse_openset_labels(emotion_rows[sample_id]["openset"])
         transcript, language, transcript_source = choose_transcript(
@@ -321,6 +336,8 @@ def build_manifests(args: argparse.Namespace) -> dict[str, Any]:
         "transcript_source_counts": dict(sorted(transcript_source_counts.items())),
         "warning": "Evidence and reasoning are heuristic weak labels.",
     }
+    if evaluation_exclusion is not None:
+        summary["evaluation_exclusion"] = evaluation_exclusion
 
     write_jsonl_atomic(samples["train"], output_paths["train"])
     write_jsonl_atomic(samples["val"], output_paths["val"])
@@ -352,6 +369,7 @@ def build_argument_parser() -> argparse.ArgumentParser:
     )
     parser.add_argument("--validation-ratio", type=float, default=0.05)
     parser.add_argument("--split-seed", type=int, default=2025)
+    add_evaluation_holdout_argument(parser)
     parser.add_argument(
         "--require-transcript",
         action="store_true",

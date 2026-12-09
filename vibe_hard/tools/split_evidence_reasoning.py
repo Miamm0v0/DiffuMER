@@ -6,7 +6,7 @@ review low-confidence rows before using them as trusted supervision.
 
 Example:
 
-    python tools/split_evidence_reasoning.py \
+    python vibe_hard/tools/split_evidence_reasoning.py \
         --input data/mer2025-dataset/track3_train_mercaptionplus.csv \
         --output data/mer2025-dataset/track3_train_mercaptionplus.split.jsonl
 """

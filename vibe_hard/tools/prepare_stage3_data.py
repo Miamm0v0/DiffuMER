@@ -26,7 +26,7 @@ from pathlib import Path
 from tempfile import NamedTemporaryFile
 from typing import Any
 
-PROJECT_ROOT = Path(__file__).resolve().parents[1]
+PROJECT_ROOT = Path(__file__).resolve().parents[2]
 if str(PROJECT_ROOT) not in sys.path:
     sys.path.insert(0, str(PROJECT_ROOT))
 
@@ -35,7 +35,7 @@ if str(VIBE_HARD_ROOT) not in sys.path:
     sys.path.insert(0, str(VIBE_HARD_ROOT))
 
 from diffumer.data.schema import EMERSample, TARGET_BLOCKS  # noqa: E402
-from tools.prepare_data import path_for_manifest  # noqa: E402
+from vibe_hard.tools.prepare_data import path_for_manifest  # noqa: E402
 
 
 def read_jsonl(path: Path) -> Iterator[tuple[str, dict[str, Any]]]:
